@@ -46,6 +46,14 @@
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 
+// Quit skips windowShouldClose: -> autosave the open request here; the unsaved prompt can cancel the quit.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    return (!self.mainWC || [self.mainWC confirmQuit]) ? NSTerminateNow : NSTerminateCancel;
+}
+
+// No save timer: without this, edits since the last save die with a crash or a force quit.
+- (void)applicationDidResignActive:(NSNotification *)note { [self.mainWC autosaveOnDeactivate]; }
+
 // C++ dtors do NOT run on app terminate -> flush deferred cache metadata explicitly.
 - (void)applicationWillTerminate:(NSNotification *)note { [self.mainWC flushCaches]; }
 

@@ -90,54 +90,22 @@ bool takePageCookie(LDAP *ld, LDAPControl **ctrls, PageCookie &cookie) {
   return cookie.more();
 }
 
-// ONE page: issue the search (with the paged control when pageSize>0) and pump entries until the
-// result message. Returns the same contract as runSearch; `ctrlsOut` carries the response controls.
-bool runOnePage(Conn &c, const d::LdapRequest &l, const std::string &filter, int sizeLimit,
-                bool wantEntries, int pageSize, PageCookie &cookie, CancelToken &tok,
-                Clock::time_point deadline, json *outEntries, int &count, int &rc, std::string &diag,
-                LDAPControl ***ctrlsOut, d::ErrorKind &kind, std::string &msg) {
-  static char noAttr[] = LDAP_NO_ATTRS; // "1.1"
-  std::vector<char *> attrPtrs;
-  if (!wantEntries) attrPtrs.push_back(noAttr);
-  else
-    for (const auto &a : l.attributes())
-      if (!a.empty()) attrPtrs.push_back(const_cast<char *>(a.c_str())); // libldap reads only
-  attrPtrs.push_back(nullptr);
-
-  LDAPControl *page = nullptr;
-  LDAPControl *sctrls[2] = {nullptr, nullptr};
-  // iscritical=0: an old/limited server ignores the control and answers unpaged instead of erroring.
-  if (pageSize > 0 &&
-      ldap_create_page_control(c.ld, pageSize, cookie.more() ? &cookie.bv : nullptr, 0, &page) ==
-          LDAP_SUCCESS)
-    sctrls[0] = page;
-
-  timeval tl{l.timeLimit(), 0};
-  int msgid = -1;
-  int r = ldap_search_ext(c.ld, l.baseDn().c_str(), scopeOf(l.scope()), filter.c_str(),
-                          attrPtrs.size() > 1 ? attrPtrs.data() : nullptr, 0,
-                          sctrls[0] ? sctrls : nullptr, nullptr, l.timeLimit() > 0 ? &tl : nullptr,
-                          sizeLimit, &msgid);
-  if (page) ldap_control_free(page);
-  if (r != LDAP_SUCCESS) {
-    if (tok.cancelled()) { kind = d::ErrorKind::Cancelled; msg = "Cancelled"; return false; }
-    kind = d::ErrorKind::Protocol; msg = errText(r, "");
-    return false;
-  }
+// Pumps the entries of one issued search until its result message; same contract as runOnePage.
+bool pumpPage(const PageQuery &q, int msgid, const PageOut &out, LDAPControl ***ctrlsOut) {
   for (;;) {
     LDAPMessage *res = nullptr;
     std::string err;
-    if (Wait w = waitMsg(c.ld, msgid, LDAP_MSG_ONE, tok, deadline, &res, err); w != Wait::Msg)
-      return pumpFail(w, err, kind, msg);
+    if (Wait w = waitMsg(q.c.ld, msgid, LDAP_MSG_ONE, q.ctx, &res, err); w != Wait::Msg)
+      return pumpFail(w, err, out.fail);
     int type = ldap_msgtype(res);
     if (type == LDAP_RES_SEARCH_ENTRY) {
-      ++count;
-      if (wantEntries && outEntries) outEntries->push_back(entryToJson(c.ld, res));
+      ++out.count;
+      if (q.wantEntries && out.entries) out.entries->push_back(entryToJson(q.c.ld, res));
       ldap_msgfree(res);
     } else if (type == LDAP_RES_SEARCH_RESULT) {
       char *dm = nullptr;
-      ldap_parse_result(c.ld, res, &rc, nullptr, &dm, nullptr, ctrlsOut, 1); // frees res
-      if (dm) { diag = dm; ldap_memfree(dm); }
+      ldap_parse_result(q.c.ld, res, &out.reply.rc, nullptr, &dm, nullptr, ctrlsOut, 1); // frees res
+      if (dm) { out.reply.diag = dm; ldap_memfree(dm); }
       return true;
     } else {
       ldap_msgfree(res); // referral etc — ignored (referrals off)
@@ -145,31 +113,64 @@ bool runOnePage(Conn &c, const d::LdapRequest &l, const std::string &filter, int
   }
 }
 
+// ONE page: issue the search (with the paged control when pageSize>0) and pump entries until the
+// result message. Returns the same contract as runSearch; `ctrlsOut` carries the response controls.
+bool runOnePage(const PageQuery &q, PageCookie &cookie, const PageOut &out, LDAPControl ***ctrlsOut) {
+  static char noAttr[] = LDAP_NO_ATTRS; // "1.1"
+  std::vector<char *> attrPtrs;
+  if (!q.wantEntries) attrPtrs.push_back(noAttr);
+  else
+    for (const auto &a : q.l.attributes())
+      if (!a.empty()) attrPtrs.push_back(const_cast<char *>(a.c_str())); // libldap reads only
+  attrPtrs.push_back(nullptr);
+
+  LDAPControl *page = nullptr;
+  LDAPControl *sctrls[2] = {nullptr, nullptr};
+  // iscritical=0: an old/limited server ignores the control and answers unpaged instead of erroring.
+  if (q.pageSize > 0 &&
+      ldap_create_page_control(q.c.ld, q.pageSize, cookie.more() ? &cookie.bv : nullptr, 0, &page) ==
+          LDAP_SUCCESS)
+    sctrls[0] = page;
+
+  timeval tl{q.l.timeLimit(), 0};
+  int msgid = -1;
+  int r = ldap_search_ext(q.c.ld, q.l.baseDn().c_str(), scopeOf(q.l.scope()), q.filter.c_str(),
+                          attrPtrs.size() > 1 ? attrPtrs.data() : nullptr, 0,
+                          sctrls[0] ? sctrls : nullptr, nullptr, q.l.timeLimit() > 0 ? &tl : nullptr,
+                          q.sizeLimit, &msgid);
+  if (page) ldap_control_free(page);
+  if (r != LDAP_SUCCESS) {
+    if (q.ctx.tok.cancelled()) {
+      out.fail.kind = d::ErrorKind::Cancelled; out.fail.msg = "Cancelled";
+      return false;
+    }
+    out.fail.kind = d::ErrorKind::Protocol; out.fail.msg = errText(r, "");
+    return false;
+  }
+  return pumpPage(q, msgid, out, ctrlsOut);
+}
+
 } // namespace
 
 // Async search across as many RFC 2696 pages as the server offers. `wantEntries` off = existence
 // probe ("1.1" = no attributes). true -> protocol result arrived (rc filled); false -> transport fail.
-bool runSearch(Conn &c, const d::LdapRequest &l, const std::string &filter, int sizeLimit,
-               bool wantEntries, int pageSize, CancelToken &tok, Clock::time_point deadline,
-               json *outEntries, int &count, int &rc, std::string &diag, int *pagesOut,
-               d::ErrorKind &kind, std::string &msg) {
+bool runSearch(PageQuery q, const PageOut &out) {
   // Never ask for a page bigger than what we're allowed to keep.
-  if (pageSize > 0 && sizeLimit > 0 && sizeLimit < pageSize) pageSize = sizeLimit;
+  if (q.pageSize > 0 && q.sizeLimit > 0 && q.sizeLimit < q.pageSize) q.pageSize = q.sizeLimit;
   PageCookie cookie;
   int pages = 0;
   for (;;) {
     LDAPControl **ctrls = nullptr;
-    bool ok = runOnePage(c, l, filter, sizeLimit, wantEntries, pageSize, cookie, tok, deadline,
-                         outEntries, count, rc, diag, &ctrls, kind, msg);
+    bool ok = runOnePage(q, cookie, out, &ctrls);
     if (!ok) { if (ctrls) ldap_controls_free(ctrls); return false; }
     ++pages;
-    if (pagesOut) *pagesOut = pages;
-    bool more = pageSize > 0 && takePageCookie(c.ld, ctrls, cookie);
+    if (out.pages) *out.pages = pages;
+    bool more = q.pageSize > 0 && takePageCookie(q.c.ld, ctrls, cookie);
     if (ctrls) ldap_controls_free(ctrls);
     // Stop on a real error, when the server has no more pages, or once we've collected our cap.
-    if (rc != LDAP_SUCCESS) return true;
+    if (out.reply.rc != LDAP_SUCCESS) return true;
     if (!more) return true;
-    if (sizeLimit > 0 && count >= sizeLimit) return true;
+    if (q.sizeLimit > 0 && out.count >= q.sizeLimit) return true;
   }
 }
 

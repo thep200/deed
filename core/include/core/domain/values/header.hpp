@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <cctype>
 #include <optional>
 #include <string>
@@ -8,6 +7,7 @@
 #include <vector>
 
 #include "core/domain/common/result.hpp"
+#include "core/domain/common/trim.hpp"
 #include "core/domain/values/key_value_entry.hpp"
 
 namespace core::domain {
@@ -18,7 +18,7 @@ struct HeaderTag {};
 class Header : public detail::KeyValueEntry<HeaderTag> {
 public:
   static Result<Header> create(std::string name, std::string value, bool enabled = true) {
-    std::string n = trim(std::move(name));
+    std::string n = detail::trim(std::move(name));
     if (enabled) {
       if (n.empty())
         return Result<Header>::fail({ErrorCode::Validation, "header name must not be empty", "header.name"});
@@ -32,12 +32,6 @@ public:
 private:
   Header(std::string n, std::string v, bool en) : KeyValueEntry(std::move(n), std::move(v), en) {}
 
-  static std::string trim(std::string s) {
-    auto ns = [](unsigned char c) { return !std::isspace(c); };
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), ns));
-    s.erase(std::find_if(s.rbegin(), s.rend(), ns).base(), s.end());
-    return s;
-  }
   // RFC 7230 token: visible ASCII excluding separators.
   static bool isToken(const std::string &s) {
     static const std::string seps = "()<>@,;:\\\"/[]?={} \t";

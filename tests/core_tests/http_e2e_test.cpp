@@ -1,17 +1,17 @@
 // e2e against the Go test server (tests/testserver) — no external network; base URL is argv[1].
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "core/app/core_api_client.hpp"
 #include "core/domain/request/request_model.hpp"
+#include "test_observer.hpp"
 
 using namespace core::domain;
+using testobs::Collector;
 
 namespace {
 int g_pass = 0, g_fail = 0;
@@ -19,48 +19,6 @@ void check(bool ok, const char *msg) {
   if (ok) ++g_pass;
   else { ++g_fail; std::printf("  FAIL: %s\n", msg); }
 }
-
-// Collects the saga's events (they arrive on a pool thread); waitTerminal() blocks until a terminal event or timeout.
-struct Collector final : IRequestObserver {
-  std::mutex mu;
-  std::condition_variable cv;
-  std::vector<ResponseEvent> events;
-  bool terminal = false;
-
-  void onEvent(RequestExecutionId, const ResponseEvent &ev) noexcept override {
-    std::lock_guard<std::mutex> lk(mu);
-    events.push_back(ev);
-    if (ev.isTerminal()) { terminal = true; cv.notify_all(); }
-  }
-  bool waitTerminal(int ms = 5000) {
-    std::unique_lock<std::mutex> lk(mu);
-    return cv.wait_for(lk, std::chrono::milliseconds(ms), [this] { return terminal; });
-  }
-  const EvCompleted *completed() const {
-    for (const auto &e : events)
-      if (const auto *c = e.get<EvCompleted>()) return c;
-    return nullptr;
-  }
-  const EvFailed *failed() const {
-    for (const auto &e : events)
-      if (const auto *f = e.get<EvFailed>()) return f;
-    return nullptr;
-  }
-  size_t messageCount() {
-    std::lock_guard<std::mutex> lk(mu);
-    size_t n = 0;
-    for (const auto &e : events)
-      if (e.get<EvMessage>()) ++n;
-    return n;
-  }
-  std::string concatMessages() {
-    std::lock_guard<std::mutex> lk(mu);
-    std::string s;
-    for (const auto &e : events)
-      if (const auto *m = e.get<EvMessage>()) s += m->payload;
-    return s;
-  }
-};
 
 RequestModel httpReq(HttpMethod m, const std::string &url, Body body, std::vector<Header> headers) {
   HttpRequest::Parts p{m, Url::create(url).take()};

@@ -92,6 +92,9 @@ add_library(core STATIC
 )
 
 # openldap (vcpkg) ships no CMake config -> find its static libs by hand (LDAP sender, SPEC_ldap).
+# Re-find on every configure: a cached hit would keep the Debug lib after switching build/ to Release.
+unset(LDAP_LIB CACHE)
+unset(LBER_LIB CACHE)
 find_library(LDAP_LIB NAMES ldap REQUIRED)
 find_library(LBER_LIB NAMES lber REQUIRED)
 

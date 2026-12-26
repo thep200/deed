@@ -83,8 +83,20 @@ void parseLdapsearch(const std::vector<std::string>& tokens, SLdap& s,
         s.url = "ldap://" + s.host + ":" + (s.port.empty() ? "389" : s.port);
 }
 
-// RFC 4516: ldap[s]://host:port/baseDn?attr1,attr2?scope?filter  (every part after host optional).
-void parseLdapUrl(const std::string& raw, SLdap& s) {
+// Pieces between `sep`, empty ones kept: n separators -> n+1 pieces.
+std::vector<std::string> splitKeepEmpty(const std::string& text, char sep) {
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char c : text) {
+        if (c == sep) { parts.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    parts.push_back(cur);
+    return parts;
+}
+
+// Scheme + host[:port] -> s.ldaps and the normalized s.url; returns what follows the first '/'.
+std::string takeLdapAuthority(const std::string& raw, SLdap& s) {
     std::string rest = raw;
     if (lower(rest).rfind("ldaps://", 0) == 0) { s.ldaps = true; rest = rest.substr(8); }
     else if (lower(rest).rfind("ldap://", 0) == 0) rest = rest.substr(7);
@@ -97,31 +109,28 @@ void parseLdapUrl(const std::string& raw, SLdap& s) {
     if (hostport.find(':') == std::string::npos && !hostport.empty())
         hostport += s.ldaps ? ":636" : ":389";
     s.url = std::string(s.ldaps ? "ldaps://" : "ldap://") + hostport;
+    return tail;
+}
 
-    std::vector<std::string> parts;
-    std::string cur;
-    for (char c : tail) {
-        if (c == '?') { parts.push_back(cur); cur.clear(); }
-        else cur += c;
-    }
-    parts.push_back(cur);
+// "cn,mail,*" -> attributes; empty items and a bare "*" (all user attributes) are dropped.
+void addUrlAttributes(const std::string& attrs, SLdap& s) {
+    for (const std::string& a : splitKeepEmpty(attrs, ','))
+        if (!a.empty() && a != "*") s.attributes.push_back(trim(a));
+}
+
+// RFC 4516: ldap[s]://host:port/baseDn?attr1,attr2?scope?filter  (every part after host optional).
+void parseLdapUrl(const std::string& raw, SLdap& s) {
+    const std::vector<std::string> parts = splitKeepEmpty(takeLdapAuthority(raw, s), '?');
     auto part = [&](size_t i) { return i < parts.size() ? urlutil::urlDecode(parts[i]) : std::string(); };
 
     s.baseDn = part(0);
-    std::string attrs = part(1);
-    if (!attrs.empty()) {
-        std::string a;
-        for (char c : attrs + ",") {
-            if (c == ',') { if (!a.empty() && a != "*") s.attributes.push_back(trim(a)); a.clear(); }
-            else a += c;
-        }
-    }
+    addUrlAttributes(part(1), s);
     std::string sc = lower(part(2));
     if (sc == "base" || sc == "one" || sc == "sub") s.scope = sc;
     s.filter = part(3);
 }
 
-d::RequestModel buildLdapDomain(const SLdap& s) {
+d::Result<d::RequestModel> buildLdapDomain(const SLdap& s) {
     d::LdapRequest::Parts p{d::Url::create(s.url).take()};
     p.startTls = s.startTls;
     p.bindDn = s.bindDn;
@@ -134,10 +143,11 @@ d::RequestModel buildLdapDomain(const SLdap& s) {
     p.timeLimit = s.timeLimit;
     p.pageSize = s.pageSize;
     // startTls + ldaps is rejected by the VO (already TLS) — the URL wins, drop the redundant flag.
-    if (s.ldaps) p.startTls = false;
-    auto ldap = d::LdapRequest::create(std::move(p)).take();
+    if (p.url.scheme() == "ldaps") p.startTls = false;
+    auto ldap = d::LdapRequest::create(std::move(p));
+    if (!ldap) return d::Result<d::RequestModel>::fail(ldap.error());
     d::RequestConfig cfg{d::Timeout::fromMillis(30000).take(), true};
-    return d::RequestModel::create(d::RequestId(""), "Imported LDAP", 0, cfg, ldap).take();
+    return d::RequestModel::create(d::RequestId(""), "Imported LDAP", 0, cfg, ldap.take());
 }
 
 } // namespace
@@ -155,8 +165,9 @@ ImportParseResult LdapImporter::parse(const std::string& input) const {
     else parseLdapUrl(trimmed, s);
 
     if (s.url.empty()) return {false, std::nullopt, {}, "missing ldap host (-H uri or -h host)"};
-    if (lower(s.url).rfind("ldaps://", 0) == 0) s.ldaps = true;
-    return {true, buildLdapDomain(s), unknown, ""};
+    auto model = buildLdapDomain(s);
+    if (!model) return {false, std::nullopt, {}, model.error().message};
+    return {true, model.take(), unknown, ""};
 }
 
 } // namespace core

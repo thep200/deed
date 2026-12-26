@@ -19,7 +19,7 @@ public:
 
 protected:
   // Cancel rides the caller's token (linkCancel): reflection TryCancel + the CQ pump. No member token
-  // slot / close() override — this instance is shared by every concurrent gRPC send.
+  // slot — this instance is shared by every concurrent gRPC send.
   domain::Status executeTyped(const domain::RequestModel &resolved, const domain::GrpcRequest &grpc,
                               domain::IResponseSink &sink,
                               const domain::ICancellationToken &cancel) override;

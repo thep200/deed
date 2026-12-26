@@ -50,15 +50,13 @@ d::SchemaRegistryRef schemaRegistryFromJson(const json &j) {
   return r;
 }
 template <class T> json kafkaKvToJson(const std::vector<T> &list) {
-  json a = json::array();
-  for (const auto &e : list) a.push_back({{"key", e.key}, {"value", e.value}, {"enabled", e.enabled ? 1 : 0}});
-  return a;
+  std::vector<KvItem> kv;
+  for (const auto &e : list) kv.push_back({e.key, e.value, e.enabled});
+  return kvObject(kv);
 }
-template <class T> std::vector<T> kafkaKvFromJson(const json &arr) {
+template <class T> std::vector<T> kafkaKvFromJson(const json &j, const char *what) {
   std::vector<T> out;
-  if (arr.is_array())
-    for (const auto &e : arr)
-      if (e.is_object()) out.push_back(T{gs(e, "key"), gs(e, "value"), gb(e, "enabled", true)});
+  for (auto &kv : kvItemsFrom(j, what)) out.push_back(T{std::move(kv.key), std::move(kv.value), kv.enabled});
   return out;
 }
 const char *kafkaAcksStr(d::Acks a) {
@@ -115,7 +113,7 @@ d::Result<d::KafkaMessage> jsonToKafkaMessage(const std::string &text) {
       // Real JSON -> re-serialize; plain string -> as-is (mid-edit drafts are stored verbatim).
       m.value.value = it->is_string() ? it->get<std::string>() : it->dump(2);
     }
-    m.headers = kafkaKvFromJson<d::KafkaHeader>(j.value("headers", json::array()));
+    m.headers = kafkaKvFromJson<d::KafkaHeader>(j.value("headers", json::object()), "headers");
     return d::Result<d::KafkaMessage>::ok(std::move(m));
   } catch (const std::exception &e) {
     return parseErr<d::KafkaMessage>(e.what());
@@ -155,7 +153,7 @@ d::Result<d::KafkaProduceConfig> jsonToKafkaProduceConfig(const std::string &tex
     c.valueFormat = gs(j, "valueFormat", "json") == "avro" ? d::KafkaValueFormat::Avro
                                                            : d::KafkaValueFormat::Json;
     c.schemaRegistry = schemaRegistryFromJson(j); // absent -> not configured
-    c.extra = kafkaKvFromJson<d::KafkaExtra>(j.value("extra", json::array()));
+    c.extra = kafkaKvFromJson<d::KafkaExtra>(j.value("extra", json::object()), "extra");
     return d::Result<d::KafkaProduceConfig>::ok(std::move(c));
   } catch (const std::exception &e) {
     return parseErr<d::KafkaProduceConfig>(e.what());
@@ -200,7 +198,7 @@ d::Result<d::KafkaConsumeConfig> jsonToKafkaConsumeConfig(const std::string &tex
     c.pollTimeout = std::chrono::milliseconds(gi(j, "pollTimeoutMs", 500));
     c.clientId = gs(j, "clientId", "deed");
     c.schemaRegistry = schemaRegistryFromJson(j);
-    c.extra = kafkaKvFromJson<d::KafkaExtra>(j.value("extra", json::array()));
+    c.extra = kafkaKvFromJson<d::KafkaExtra>(j.value("extra", json::object()), "extra");
     return d::Result<d::KafkaConsumeConfig>::ok(std::move(c));
   } catch (const std::exception &e) {
     return parseErr<d::KafkaConsumeConfig>(e.what());

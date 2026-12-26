@@ -202,17 +202,18 @@ std::string CollectionStore::findRelPathById(const std::string &id) const {
   if (id.empty())
     return "";
   std::lock_guard<std::mutex> lk(idMu_);
-  if (!idIndexBuilt_)
+  const bool wasBuilt = idIndexBuilt_;
+  if (!wasBuilt)
     buildIdIndexLocked();
   auto it = idIndex_.find(id);
-  if (it == idIndex_.end())
-    return "";
-  // Guard against changes outside the app: cached path gone -> rebuild once and re-look up.
-  if (fs::exists(fs::path(fsutil::join(root_, it->second))))
+  if (it != idIndex_.end() && fs::exists(fs::path(fsutil::join(root_, it->second))))
     return it->second;
+  if (!wasBuilt)
+    return ""; // index is fresh: the id is not on disk
+  // Guard against changes outside the app (file added, moved or removed): rebuild once and re-look up.
   buildIdIndexLocked();
-  auto it2 = idIndex_.find(id);
-  return it2 != idIndex_.end() ? it2->second : "";
+  it = idIndex_.find(id);
+  return it != idIndex_.end() ? it->second : "";
 }
 
 std::map<std::string, std::string> CollectionStore::loadBodyDrafts(const std::string &relPath) const {

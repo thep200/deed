@@ -51,7 +51,7 @@ d::Result<Payload> parse(d::TypeTag<d::GraphQlRequest>, const json &b) {
                      ? "graphql-ws"
                      : "graphql-transport-ws";
   if (p.subTransport == d::GqlSubTransport::Http) p.wsProtocol.clear();
-  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "[]");
+  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "{}");
   if (!h) return d::Result<Payload>::fail(h.error());
   p.headers = h.take();
   auto a = serialFrom<d::Auth>(b, "auth", core::serial::jsonToAuth, "{\"type\":\"none\"}");

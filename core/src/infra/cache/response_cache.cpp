@@ -56,7 +56,7 @@ void ResponseCache::put(const std::string& id, ResponseRecord r) {
     std::uint64_t b = r.bytes;
     if (l2_) l2_->put(id, r, b);                          // write-through; r still read here, moved below
     if (b < ramThresholdBytes_) l1_->put(id, std::move(r), b);
-    // b >= threshold -> disk only (does not occupy RAM)
+    else l1_->remove(id);   // b >= threshold -> disk only; an older small copy in RAM would shadow it
 }
 
 void ResponseCache::remove(const std::string& id) {

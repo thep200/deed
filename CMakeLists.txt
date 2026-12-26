@@ -33,6 +33,9 @@ if(ENABLE_UBSAN)
 endif()
 
 # --- Libraries from vcpkg (manifest mode auto-installs at configure time) ---
+# build/ serves both presets and find_library caches its hit: re-find OpenSSL so it follows CMAKE_BUILD_TYPE.
+unset(OPENSSL_CRYPTO_LIBRARY CACHE)
+unset(OPENSSL_SSL_LIBRARY CACHE)
 find_package(cpr CONFIG REQUIRED)
 find_package(CURL REQUIRED)                 # WebSocket transport (curl_ws_* — SPEC_websocket §3)
 find_package(nlohmann_json CONFIG REQUIRED)

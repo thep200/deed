@@ -8,20 +8,15 @@ namespace core::serial {
 namespace d = core::domain;
 
 std::string metadataToJson(const d::GrpcMetadata &md) {
-  json a = json::array();
-  for (const auto &e : md.entries())
-    a.push_back({{"key", e.key}, {"value", e.value}, {"enabled", e.enabled ? 1 : 0}});
-  return a.dump(2);
+  std::vector<KvItem> kv;
+  for (const auto &e : md.entries()) kv.push_back({e.key, e.value, e.enabled});
+  return kvObject(kv).dump(2);
 }
 d::Result<d::GrpcMetadata> jsonToMetadata(const std::string &text) {
   try {
-    auto j = parseGuarded(text, "[]");
-    if (!j.is_array()) return parseErr<d::GrpcMetadata>("metadata must be a JSON array");
     std::vector<d::MetadataEntry> entries;
-    for (const auto &e : j) {
-      if (!e.is_object()) continue;
-      entries.push_back({gs(e, "key"), gs(e, "value"), gb(e, "enabled", true)});
-    }
+    for (auto &kv : kvItemsFrom(parseGuarded(text, "{}"), "metadata"))
+      entries.push_back({std::move(kv.key), std::move(kv.value), kv.enabled});
     return d::GrpcMetadata::create(std::move(entries));
   } catch (const std::exception &e) {
     return parseErr<d::GrpcMetadata>(e.what());

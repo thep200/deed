@@ -1,18 +1,18 @@
 // e2e against the Go reflection echo server (tests/grpcserver); argv[1] = "grpc://host:port".
-#include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
 #include "core/app/core_api_client.hpp"
 #include "core/domain/request/request_model.hpp"
+#include "test_fs.hpp"
+#include "test_observer.hpp"
 
 namespace fs = std::filesystem;
 using namespace core::domain;
+using testobs::Collector;
 
 namespace {
 int g_pass = 0, g_fail = 0;
@@ -20,44 +20,6 @@ void check(bool ok, const char *msg) {
   if (ok) ++g_pass;
   else { ++g_fail; std::printf("  FAIL: %s\n", msg); }
 }
-
-struct Collector final : IRequestObserver {
-  std::mutex mu;
-  std::condition_variable cv;
-  std::vector<ResponseEvent> events;
-  bool terminal = false;
-  void onEvent(RequestExecutionId, const ResponseEvent &ev) noexcept override {
-    std::lock_guard<std::mutex> lk(mu);
-    events.push_back(ev);
-    if (ev.isTerminal()) { terminal = true; cv.notify_all(); }
-  }
-  bool waitTerminal(int ms = 8000) {
-    std::unique_lock<std::mutex> lk(mu);
-    return cv.wait_for(lk, std::chrono::milliseconds(ms), [this] { return terminal; });
-  }
-  const EvCompleted *completed() const {
-    for (const auto &e : events)
-      if (const auto *c = e.get<EvCompleted>()) return c;
-    return nullptr;
-  }
-  const EvFailed *failed() const {
-    for (const auto &e : events)
-      if (const auto *f = e.get<EvFailed>()) return f;
-    return nullptr;
-  }
-  size_t messageCount() const {
-    size_t n = 0;
-    for (const auto &e : events)
-      if (e.get<EvMessage>()) ++n;
-    return n;
-  }
-  std::string concatMessages() const {
-    std::string s;
-    for (const auto &e : events)
-      if (const auto *m = e.get<EvMessage>()) s += m->payload;
-    return s;
-  }
-};
 
 RequestModel grpcReq(const std::string &target, const std::string &service, const std::string &method,
                      GrpcMethodType mt, const std::string &messageJson) {
@@ -80,9 +42,7 @@ int main(int argc, char **argv) {
   if (pos != std::string::npos) target = target.substr(pos + 3);
   std::printf("== grpc_e2e (target=%s) ==\n", target.c_str());
 
-  auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-  auto root = fs::temp_directory_path() / ("deed_grpc_e2e_" + std::to_string(stamp));
-  fs::create_directories(root);
+  auto root = testfs::makeTempDir("grpc_e2e");
   core::app::CoreApiClient::Config ccfg;
   ccfg.collectionRoot = root.string();
   auto client = core::app::CoreApiClient::create(std::move(ccfg));
@@ -152,6 +112,7 @@ int main(int argc, char **argv) {
           "gRPC bidi echoed all messages");
   }
 
+  client.reset(); // its stores can write under root until they are gone
   fs::remove_all(root);
   std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

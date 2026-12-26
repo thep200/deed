@@ -5,6 +5,7 @@
 #import "widgets/OS9EnvGrid.h"
 #import "widgets/OS9Toast.h"
 
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
     NSMutableDictionary<NSString *, NSString *> *_values; // Key(env,alias) -> value
     NSMutableSet<NSString *> *_dirtyEnvs;
     NSMutableSet<NSString *> *_removedEnvs; // envs whose file to delete on save (rename/delete)
+    NSMutableSet<NSString *> *_unreadableEnvs; // file is there but did not load: shown empty, never written
     NSMutableSet<NSString *> *_secretAliases; // aliases marked "secret" (per-alias flag)
 }
 
@@ -40,6 +42,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
         _values = [NSMutableDictionary dictionary];
         _dirtyEnvs = [NSMutableSet set];
         _removedEnvs = [NSMutableSet set];
+        _unreadableEnvs = [NSMutableSet set];
         _secretAliases = [NSMutableSet set];
     }
     return self;
@@ -64,7 +67,8 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 - (void)reload {
     OS9SafeEndEditing(_grid.window, nil);
     [self view];
-    [self loadFromStore];
+    // Edits a failed save left pending exist only in memory: keep them so the next save can retry.
+    if (_dirtyEnvs.count == 0 && _removedEnvs.count == 0) [self loadFromStore];
     [self pushToGrid];
 }
 
@@ -74,6 +78,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
     [_values removeAllObjects];
     [_dirtyEnvs removeAllObjects];
     [_removedEnvs removeAllObjects];
+    [_unreadableEnvs removeAllObjects];
     [_secretAliases removeAllObjects];
     if (!_envRepo) return;
 
@@ -83,10 +88,15 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
         [_envNames addObject:[NSString stringWithUTF8String:n.c_str()]];
 
     NSMutableArray<NSString *> *aliasOrder = [NSMutableArray array];
+    NSMutableArray<NSString *> *unreadable = [NSMutableArray array];
     for (NSString *env in _envNames) {
         core::Environment e;
         try { e = _envRepo->load(env.UTF8String); }
-        catch (...) { continue; }
+        catch (...) {
+            // Global has no file until its first save: only a file that is there counts as unreadable.
+            if (![env isEqualToString:GlobalEnvName()] || _envRepo->exists(env.UTF8String)) [unreadable addObject:env];
+            continue;
+        }
         for (const auto &k : e.keys) {
             NSString *alias = [NSString stringWithUTF8String:k.key.c_str()];
             if (![aliasOrder containsObject:alias]) [aliasOrder addObject:alias];
@@ -95,14 +105,20 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
         }
     }
     [_aliases addObjectsFromArray:aliasOrder];
+    [_unreadableEnvs addObjectsFromArray:unreadable];
+    if (unreadable.count)
+        [self showToast:[NSString stringWithFormat:StrFmtEnvLoadFailed, [unreadable componentsJoinedByString:@", "]]
+                   kind:2];
 }
 
-- (void)save {
-    if (!_envRepo) return;
+- (BOOL)save {
+    if (!_envRepo) return YES;
     OS9SafeEndEditing(_grid.window, nil);
     [_grid commitEditing];
+    NSMutableArray<NSString *> *failed = [NSMutableArray array];
+    NSMutableSet<NSString *> *unwritten = [NSMutableSet set];
     for (NSString *env in _dirtyEnvs) {
-        if ([_removedEnvs containsObject:env]) continue;
+        if ([_removedEnvs containsObject:env] || [_unreadableEnvs containsObject:env]) continue;
         core::Environment e;
         e.name = env.UTF8String;
         for (NSString *alias in _aliases) {
@@ -113,13 +129,58 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
             k.secret = [_secretAliases containsObject:alias];   // per-alias flag, mirrored into every env
             e.keys.push_back(k);
         }
-        try { _envRepo->save(e); } catch (...) {}
+        try { _envRepo->save(e); continue; }
+        catch (const std::exception &ex) { [failed addObject:[NSString stringWithFormat:@"%@: %@", env, @(ex.what())]]; }
+        catch (...) { [failed addObject:env]; }
+        [unwritten addObject:env];
     }
-    for (NSString *env in _removedEnvs) {
-        try { _envRepo->remove(env.UTF8String); } catch (...) {}
+    // A rename is "write new, remove old": while a write is pending the old file may be the only copy.
+    NSMutableSet<NSString *> *unremoved = [_removedEnvs mutableCopy];
+    if (unwritten.count == 0) {
+        NSSet<NSString *> *written = [self listedEnvNames];
+        NSMutableSet<NSString *> *left = [NSMutableSet set];
+        for (NSString *env in _removedEnvs) {
+            if ([self fileOfRemovedEnv:env isLiveIn:written]) { [unremoved removeObject:env]; continue; }
+            try { _envRepo->remove(env.UTF8String); } catch (...) { [left addObject:env]; }
+        }
+        // The store's remove() reports nothing: an env that is still listed was not deleted.
+        [left unionSet:[self listedEnvNames]];
+        [unremoved intersectSet:left];
+        for (NSString *env in unremoved) [failed addObject:[NSString stringWithFormat:StrFmtEnvRemoveFailed, env]];
     }
-    [_dirtyEnvs removeAllObjects];
-    [_removedEnvs removeAllObjects];
+    [_dirtyEnvs setSet:unwritten];
+    [_removedEnvs setSet:unremoved];
+    if (failed.count)
+        [self showToast:[NSString stringWithFormat:StrFmtEnvSaveFailed, [failed componentsJoinedByString:@"; "]] kind:2];
+    return failed.count == 0;
+}
+
+- (BOOL)hasPendingEdits { return _dirtyEnvs.count > 0 || _removedEnvs.count > 0; }
+
+- (NSSet<NSString *> *)listedEnvNames {
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    try {
+        for (const auto &n : _envRepo->list())
+            if (NSString *name = [NSString stringWithUTF8String:n.c_str()]) [names addObject:name];
+    } catch (...) {}
+    return names;
+}
+
+// YES = removing this name would delete a live env: same name, or a case twin sharing its file (both listed = two files).
+- (BOOL)fileOfRemovedEnv:(NSString *)env isLiveIn:(NSSet<NSString *> *)listed {
+    for (NSString *live in _envNames) {
+        if ([live isEqualToString:env]) return YES;
+        if ([live caseInsensitiveCompare:env] == NSOrderedSame &&
+            !([listed containsObject:live] && [listed containsObject:env])) return YES;
+    }
+    return NO;
+}
+
+// An env whose file did not load shows empty cells: writing or renaming it would replace the values still in the file.
+- (BOOL)refuseUnreadableEnv:(NSString *)env {
+    if (![_unreadableEnvs containsObject:env]) return NO;
+    [self showToast:[NSString stringWithFormat:StrFmtEnvLoadFailed, env] kind:2];
+    return YES;
 }
 
 #pragma mark OS9EnvGridDelegate
@@ -129,6 +190,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 }
 
 - (void)envGrid:(OS9EnvGrid *)g setValue:(NSString *)val forAlias:(NSString *)alias env:(NSString *)env {
+    if ([self refuseUnreadableEnv:env]) { [g reloadData]; return; }
     _values[Key(env, alias)] = val;
     [_dirtyEnvs addObject:env];
     [_removedEnvs removeObject:env];
@@ -175,6 +237,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 
 - (void)envGrid:(OS9EnvGrid *)g renameEnv:(NSString *)oldEnv to:(NSString *)newEnv {
     if ([oldEnv isEqualToString:GlobalEnvName()]) return;   // reserved base
+    if ([self refuseUnreadableEnv:oldEnv]) return;
     if ([_envNames containsObject:newEnv]) {
         [self errorDialog:[NSString stringWithFormat:StrFmtEnvExists, newEnv]];
         return;
@@ -189,6 +252,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
     NSInteger idx = [_envNames indexOfObject:oldEnv];
     if (idx != NSNotFound) _envNames[idx] = newEnv;
     [_dirtyEnvs addObject:newEnv];
+    [_removedEnvs removeObject:newEnv];   // renamed back, or onto a deleted env's name: that file is written, not removed
     [_removedEnvs addObject:oldEnv];   // delete old file on save
     // Update activeEnv if it matches.
     if (_sessionRepo && _sessionRepo->getActiveEnv() == std::string(oldEnv.UTF8String))
@@ -216,6 +280,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
     for (NSString *alias in _aliases) [_values removeObjectForKey:Key(env, alias)];
     [_envNames removeObject:env];
     [_dirtyEnvs removeObject:env];
+    [_unreadableEnvs removeObject:env];   // deleted on purpose: an env added under this name later is a new file
     [_removedEnvs addObject:env];
     if (_sessionRepo && _sessionRepo->getActiveEnv() == std::string(env.UTF8String))
         _sessionRepo->setActiveEnv("");   // deleted the active env -> none selected

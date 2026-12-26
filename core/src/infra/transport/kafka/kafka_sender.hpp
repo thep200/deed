@@ -1,5 +1,5 @@
 // <rdkafkacpp.h> is confined to src/infra/transport/kafka (layering_gate). Stateless across calls: each
-// execute() owns its producer/consumer; no push/close — the consumer loop cooperatively polls the token.
+// execute() owns its producer/consumer; no session control — the consumer loop cooperatively polls the token.
 #pragma once
 
 #include "infra/transport/kafka/schema_registry_client.hpp"

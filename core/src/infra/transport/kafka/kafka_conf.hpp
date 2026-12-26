@@ -37,11 +37,17 @@ struct MappedErr {
 MappedErr mapProduceErr(RdKafka::ErrorCode err);
 MappedErr mapConsumeErr(RdKafka::ErrorCode err);
 
-void produce(const std::string &bootstrap, const d::KafkaSecurity &security, const d::KafkaProduceSpec &spec,
-            d::IResponseSink &sink, const d::ICancellationToken &cancel, std::chrono::milliseconds requestTimeout,
-            SchemaRegistryClient &registry);
-void consume(const std::string &bootstrap, const d::KafkaSecurity &security, const d::KafkaConsumeSpec &spec,
-            d::IResponseSink &sink, const d::ICancellationToken &cancel, std::chrono::milliseconds requestTimeout,
-            SchemaRegistryClient &registry);
+// Everything one produce()/consume() call shares besides its spec; references must outlive the call.
+struct KafkaCall {
+  const std::string &bootstrap;
+  const d::KafkaSecurity &security;
+  d::IResponseSink &sink;
+  const d::ICancellationToken &cancel;
+  std::chrono::milliseconds requestTimeout;
+  SchemaRegistryClient &registry;
+};
+
+void produce(const KafkaCall &call, const d::KafkaProduceSpec &spec);
+void consume(const KafkaCall &call, const d::KafkaConsumeSpec &spec);
 
 } // namespace core::infra::kafka_detail

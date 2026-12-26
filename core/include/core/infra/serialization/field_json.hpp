@@ -20,19 +20,27 @@
 
 namespace core::serial {
 
-// Headers — JSON array [{key,value,enabled}] <-> HeaderList.
+// Key/value tabs are flat JSON objects {key: value}; a "//" key prefix = disabled line. Legacy [{key,value,enabled}] still reads.
+// Headers <-> HeaderList.
 std::string headersToJson(const domain::HeaderList &);
 domain::Result<domain::HeaderList> jsonToHeaders(const std::string &);
 
-// Query params — JSON array [{key,value,enabled}] <-> QueryParamList.
+// Query params <-> QueryParamList.
 std::string paramsToJson(const domain::QueryParamList &);
 domain::Result<domain::QueryParamList> jsonToParams(const std::string &);
+// URL bar with "?a=1&b=2": strip + decode the query into the params text (same key -> overwrite + enable). No '?' -> changed=false.
+struct UrlQuerySplit {
+  std::string url;        // part before '?'
+  std::string paramsText; // merged params JSON
+  bool changed = false;
+};
+domain::Result<UrlQuerySplit> splitUrlQueryIntoParams(const std::string &url, const std::string &paramsText);
 
 // Auth — flat JSON discriminated by "type" (none/basic/bearer/oauth2). Legacy nested sub-objects and "apikey" still read.
 std::string authToJson(const domain::Auth &);
 domain::Result<domain::Auth> jsonToAuth(const std::string &);
 
-// Body — JSON {mode, json|text|xml | formUrlEncoded[] | multipart[] | binary{filePath}} <-> Body.
+// Body — JSON {mode, json|text|xml | formUrlEncoded{} | multipart[] | binary{filePath}} <-> Body.
 std::string bodyToJson(const domain::Body &);
 domain::Result<domain::Body> jsonToBody(const std::string &);
 
@@ -52,7 +60,7 @@ domain::Result<domain::RequestConfig> jsonToConfig(const std::string &);
 std::string kafkaRequestConfigToJson(const domain::RequestConfig &);
 domain::Result<domain::RequestConfig> jsonToKafkaRequestConfig(const std::string &);
 
-// gRPC metadata — JSON array [{key,value,enabled}] <-> GrpcMetadata.
+// gRPC metadata <-> GrpcMetadata (flat object, see top).
 std::string metadataToJson(const domain::GrpcMetadata &);
 domain::Result<domain::GrpcMetadata> jsonToMetadata(const std::string &);
 

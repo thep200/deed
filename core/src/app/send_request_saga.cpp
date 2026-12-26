@@ -4,7 +4,10 @@
 
 #include <chrono>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace core::app {
@@ -49,6 +52,12 @@ std::optional<d::JsonText> validatableJson(const d::KafkaRequest &p) {
   });
   return out;
 }
+std::optional<d::JsonText> validatableJson(const d::GraphQlRequest &p) {
+  // Blank variables mean "none" (the sender puts {} on the wire), so only real text is validated.
+  const d::JsonText &vars = p.op().variables;
+  if (vars.text().find_first_not_of(" \t\r\n") == std::string::npos) return std::nullopt;
+  return vars;
+}
 template <class T> std::optional<d::JsonText> validatableJson(const T &) { return std::nullopt; }
 
 std::optional<d::JsonText> jsonToValidate(const d::RequestModel &m) {
@@ -57,13 +66,17 @@ std::optional<d::JsonText> jsonToValidate(const d::RequestModel &m) {
 
 struct FnSink final : d::IResponseSink {
   std::function<void(const d::ResponseEvent &)> fn;
+  std::function<void(std::shared_ptr<d::ISessionControl>)> bind;
   void emit(const d::ResponseEvent &ev) override { fn(ev); }
+  void bindSession(std::shared_ptr<d::ISessionControl> c) override { bind(std::move(c)); }
 };
 
 } // namespace
 
-SendRequestSaga::SendRequestSaga(d::RequestExecutionId exec, d::RequestModel request, Deps deps)
-    : exec_(std::move(exec)), request_(std::move(request)), deps_(std::move(deps)) {}
+SendRequestSaga::SendRequestSaga(d::RequestExecutionId exec, d::RequestModel request, Deps deps,
+                                 std::optional<d::ApiError> rejected)
+    : exec_(std::move(exec)), request_(std::move(request)), deps_(std::move(deps)),
+      rejected_(std::move(rejected)) {}
 
 void SendRequestSaga::run(d::IRequestObserver &observer) {
   // Single emit path so cancel/validate paths and sender-driven events share state + cache side effects.
@@ -87,6 +100,10 @@ void SendRequestSaga::run(d::IRequestObserver &observer) {
   }
 
   state_ = SagaState::Validating;
+  if (rejected_) {
+    emit(d::ResponseEvent(d::EvFailed{*rejected_}));
+    return;
+  }
   if (deps_.jsonValidator) {
     if (auto jt = jsonToValidate(request_)) {
       auto v = deps_.jsonValidator->validate(*jt);
@@ -119,7 +136,6 @@ void SendRequestSaga::run(d::IRequestObserver &observer) {
   domain::IRequestSender *picked = nullptr;
   for (auto *s : deps_.senders)
     if (s && s->supports(request_.type())) { picked = s; break; }
-  sender_.store(picked, std::memory_order_release);
   if (!picked) {
     emit(d::ResponseEvent(d::EvFailed{{d::ErrorKind::Unsupported, "no sender for request type", {}}}));
     return;
@@ -137,33 +153,46 @@ void SendRequestSaga::run(d::IRequestObserver &observer) {
   }
 
   // For duplex/stream sessions execute() blocks until close, keeping the saga alive so push/cancel
-  // from other threads reach the bound sender.
+  // from other threads reach the control its sender bound for THIS execution.
   FnSink sink;
   sink.fn = emit;
+  sink.bind = [this](std::shared_ptr<d::ISessionControl> c) { bindControl(std::move(c)); };
+  bindControl(std::make_shared<d::NoSessionControl>()); // until (unless) the sender publishes its own
   d::Status s = picked->execute(request_, sink, token_);
-  sender_.store(nullptr, std::memory_order_release); // session ended -> no more push/close routing
+  bindControl(nullptr); // session ended -> no more push/close routing
   // Sender failed without emitting a terminal event -> synthesize one so the observer always sees a terminal.
   if (!s && !terminal())
     emit(d::ResponseEvent(d::EvFailed{{toErrorKind(s.error().code), s.error().message, {}}}));
 }
 
+void SendRequestSaga::bindControl(std::shared_ptr<d::ISessionControl> control) {
+  std::lock_guard<std::mutex> lk(controlMu_);
+  control_ = std::move(control);
+}
+
+// Copied out under the lock: callers reach into transport state, which must not run under controlMu_.
+std::shared_ptr<d::ISessionControl> SendRequestSaga::control() const {
+  std::lock_guard<std::mutex> lk(controlMu_);
+  return control_;
+}
+
 void SendRequestSaga::cancel() {
   token_.cancel();
   // Unblock a live session so the blocked execute() returns (idempotent close).
-  if (auto *s = sender_.load(std::memory_order_acquire)) s->close(1000, "cancelled");
+  if (auto c = control()) c->close(1000, "cancelled");
 }
 
 domain::Status SendRequestSaga::push(domain::WsMessage m) {
-  auto *s = sender_.load(std::memory_order_acquire);
-  return s ? s->push(std::move(m)) : d::Status::fail({d::ErrorCode::Unsupported, "no sender"});
+  auto c = control();
+  return c ? c->push(std::move(m)) : d::Status::fail({d::ErrorCode::Unsupported, "no sender"});
 }
 domain::Status SendRequestSaga::halfClose() {
-  auto *s = sender_.load(std::memory_order_acquire);
-  return s ? s->halfClose() : d::Status::fail({d::ErrorCode::Unsupported, "no sender"});
+  auto c = control();
+  return c ? c->halfClose() : d::Status::fail({d::ErrorCode::Unsupported, "no sender"});
 }
 domain::Status SendRequestSaga::close(int code, std::string reason) {
-  auto *s = sender_.load(std::memory_order_acquire);
-  return s ? s->close(code, std::move(reason))
+  auto c = control();
+  return c ? c->close(code, std::move(reason))
            : d::Status::fail({d::ErrorCode::Unsupported, "no sender"});
 }
 

@@ -3,10 +3,10 @@
 // only enqueues frames for the I/O thread's next tick.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 
 #include "core/domain/ws/websocket_request.hpp"
@@ -63,13 +63,10 @@ namespace core::infra {
 
 // execute() BLOCKS for the whole session (keeping the saga alive so push/close from other threads reach
 // the channel). The .env tunables arrive as a pre-built WsConfig base; per-request TLS/timeout are
-// layered on at execute time. One session per adapter.
+// layered on at execute time. Shared by concurrent sends: no session state in members.
 class WsSenderAdapter final : public TypedSender<domain::WebSocketRequest> {
 public:
   explicit WsSenderAdapter(core::WsConfig base) : base_(base) {}
-
-  domain::Status push(domain::WsMessage) override;
-  domain::Status close(int code, std::string reason) override;
 
 protected:
   domain::Status executeTyped(const domain::RequestModel &resolved,
@@ -78,10 +75,8 @@ protected:
   const char *mismatchMessage() const override { return "not a websocket request"; }
 
 private:
-  core::WsConfig base_;                            // .env tunables; per-request TLS/timeout layered at execute
-  std::uint64_t nextId_ = 1;                       // session-id counter (one session at a time)
-  std::mutex mu_;                                  // guards channel_ (set by execute, read by push/close)
-  std::shared_ptr<core::IStreamChannel> channel_;  // send side of the active session
+  const core::WsConfig base_;              // .env tunables; per-request TLS/timeout layered at execute
+  std::atomic<std::uint64_t> nextId_{1};   // session-id counter (bumped by concurrent executes)
 };
 
 } // namespace core::infra

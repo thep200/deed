@@ -47,20 +47,40 @@ static CGImageRef OS9CreateCornerMask(int rpx) {
         [_window close];
     }
 }
+// Blocking "not saved" question; buttons = [stay, lose the changes], Return and Esc both stay. YES = lose them.
+- (BOOL)confirmLosingChanges:(NSString *)message title:(NSString *)title buttons:(NSArray<NSString *> *)buttons {
+    return [OS9Dialog confirmWithTitle:title message:message buttons:buttons
+                         defaultButton:0 cancelButton:0 icon:OS9AlertCaution parent:_window] == 1;
+}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
-    [self autosaveCurrent];
+    // Settings/Environments are written by Back only: commit them here, a failure needs a blocking choice.
+    if (![self commitConfigOrConfirm]) return NO;
+    // A toast would vanish with the window: an unsaved request needs a blocking choice.
+    if (NSString *unsaved = [self autosaveCurrent]) {
+        if (![self confirmLosingChanges:[NSString stringWithFormat:StrFmtConfirmCloseUnsaved, unsaved]
+                                  title:StrDlgCloseUnsaved
+                                buttons:@[ StrCancel, StrBtnCloseAnyway ]]) return NO;
+    }
     // Stop the spinner + clear the sending flag on EVERY close path (not just the OS9 close button),
     // so closing mid-send doesn't leave a live timer / stuck _sending state.
     [_spinTimer invalidate]; _spinTimer = nil;
     _sending = NO;
     [self flushCaches];   // persist cache index before the window (and likely the app) goes away
+    _closeConfirmed = YES;
     return YES;
 }
 
-// Persist deferred cache metadata. Called on window close + applicationWillTerminate because C++ dtors
+// Cmd+Q / Dock Quit / logout never reach windowShouldClose: -> run the same autosave + unsaved prompt. NO = stay open.
+- (BOOL)confirmQuit {
+    return _closeConfirmed || [self windowShouldClose:_window];
+}
+
+// Persist deferred cache metadata + session. Called on window close + applicationWillTerminate because C++ dtors
 // (which would otherwise flush) do NOT run on macOS app terminate.
 - (void)flushCaches {
-    if (_apiClient) _apiClient->cache().flush();
+    if (!_apiClient) return;
+    _apiClient->cache().flush();
+    _apiClient->session().flush();   // debounced last-opened/active-env would die with the process
 }
 - (void)windowDidResize:(NSNotification *)note { [self relayout]; }
 

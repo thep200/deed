@@ -1,9 +1,12 @@
 #include "core/infra/serialization/field_json.hpp"
 
+#include <algorithm>
+
 #include <nlohmann/json.hpp>
 
 #include "infra/serialization/field_json_common.hpp"
 #include "infra/serialization/wire_format.hpp"
+#include "infra/transport/shared/url_util.hpp"
 
 namespace core::serial {
 namespace d = core::domain;
@@ -19,11 +22,20 @@ const char *rawSubtypeKey(d::RawSubtype s) {
   }
   return w::kBodyJson;
 }
-std::vector<d::FormField> formFieldsFrom(const json &j) {
+json formFieldsToJson(const std::vector<d::FormField> &fields) {
+  std::vector<KvItem> kv;
+  for (const auto &f : fields) kv.push_back({f.key, f.value, f.enabled});
+  return kvObject(kv);
+}
+std::vector<d::FormField> formFieldsFromJson(const json &j) {
   std::vector<d::FormField> fields;
-  if (auto it = j.find("formUrlEncoded"); it != j.end() && it->is_array())
-    for (const auto &e : *it) fields.push_back({gs(e, "key"), gs(e, "value"), gb(e, "enabled", true)});
+  for (auto &kv : kvItemsFrom(j, "formUrlEncoded"))
+    fields.push_back({std::move(kv.key), std::move(kv.value), kv.enabled});
   return fields;
+}
+std::vector<d::FormField> formFieldsFrom(const json &j) {
+  if (auto it = j.find("formUrlEncoded"); it != j.end() && !it->is_null()) return formFieldsFromJson(*it);
+  return {};
 }
 std::vector<d::MultipartPart> multipartPartsFrom(const json &j) {
   std::vector<d::MultipartPart> parts;
@@ -42,19 +54,15 @@ std::vector<d::MultipartPart> multipartPartsFrom(const json &j) {
 } // namespace
 
 std::string headersToJson(const d::HeaderList &list) {
-  json a = json::array();
-  for (const auto &h : list.items())
-    a.push_back({{"key", h.name()}, {"value", h.value()}, {"enabled", h.enabled() ? 1 : 0}});
-  return a.dump(2);
+  std::vector<KvItem> kv;
+  for (const auto &h : list.items()) kv.push_back({h.name(), h.value(), h.enabled()});
+  return kvObject(kv).dump(2);
 }
 d::Result<d::HeaderList> jsonToHeaders(const std::string &text) {
   try {
-    auto j = parseGuarded(text, "[]");
-    if (!j.is_array()) return parseErr<d::HeaderList>("headers must be a JSON array");
     std::vector<d::Header> items;
-    for (const auto &e : j) {
-      if (!e.is_object()) continue;
-      auto h = d::Header::create(gs(e, "key"), gs(e, "value"), gb(e, "enabled", true));
+    for (auto &kv : kvItemsFrom(parseGuarded(text, "{}"), "headers")) {
+      auto h = d::Header::create(std::move(kv.key), std::move(kv.value), kv.enabled);
       if (!h) return d::Result<d::HeaderList>::fail(h.error());
       items.push_back(h.take());
     }
@@ -65,19 +73,15 @@ d::Result<d::HeaderList> jsonToHeaders(const std::string &text) {
 }
 
 std::string paramsToJson(const d::QueryParamList &list) {
-  json a = json::array();
-  for (const auto &p : list.items())
-    a.push_back({{"key", p.key()}, {"value", p.value()}, {"enabled", p.enabled() ? 1 : 0}});
-  return a.dump(2);
+  std::vector<KvItem> kv;
+  for (const auto &p : list.items()) kv.push_back({p.key(), p.value(), p.enabled()});
+  return kvObject(kv).dump(2);
 }
 d::Result<d::QueryParamList> jsonToParams(const std::string &text) {
   try {
-    auto j = parseGuarded(text, "[]");
-    if (!j.is_array()) return parseErr<d::QueryParamList>("params must be a JSON array");
     std::vector<d::QueryParam> items;
-    for (const auto &e : j) {
-      if (!e.is_object()) continue;
-      auto p = d::QueryParam::create(gs(e, "key"), gs(e, "value"), gb(e, "enabled", true));
+    for (auto &kv : kvItemsFrom(parseGuarded(text, "{}"), "params")) {
+      auto p = d::QueryParam::create(std::move(kv.key), std::move(kv.value), kv.enabled);
       if (!p) return d::Result<d::QueryParamList>::fail(p.error());
       items.push_back(p.take());
     }
@@ -85,6 +89,26 @@ d::Result<d::QueryParamList> jsonToParams(const std::string &text) {
   } catch (const std::exception &e) {
     return parseErr<d::QueryParamList>(e.what());
   }
+}
+
+d::Result<UrlQuerySplit> splitUrlQueryIntoParams(const std::string &url, const std::string &paramsText) {
+  UrlQuerySplit out{url, paramsText, false};
+  if (url.find('?') == std::string::npos) return d::Result<UrlQuerySplit>::ok(std::move(out));
+  auto cur = jsonToParams(paramsText);
+  if (!cur) return d::Result<UrlQuerySplit>::fail(cur.error());
+  std::vector<core::KeyValue> pairs;
+  urlutil::splitUrlQuery(out.url, pairs); // out.url keeps the part before '?'; fragment dropped
+  std::vector<d::QueryParam> items = cur.value().items();
+  for (const auto &kv : pairs) {
+    auto p = d::QueryParam::create(kv.key, kv.value, true);
+    if (!p) continue; // "=v" (empty key) -> nothing to add
+    auto hit = std::find_if(items.begin(), items.end(), [&](const d::QueryParam &q) { return q.key() == kv.key; });
+    if (hit != items.end()) *hit = p.take();
+    else items.push_back(p.take());
+  }
+  out.paramsText = paramsToJson(d::QueryParamList(std::move(items)));
+  out.changed = true;
+  return d::Result<UrlQuerySplit>::ok(std::move(out));
 }
 
 // One flat shape discriminated by "type": fields sit next to the discriminator, no per-type sub-object.
@@ -161,10 +185,7 @@ std::string bodyToJson(const d::Body &body) {
       j[mode] = b.text;
     } else if constexpr (std::is_same_v<T, d::BodyFormUrlEncoded>) {
       j["mode"] = w::kBodyForm;
-      json a = json::array();
-      for (const auto &f : b.fields)
-        a.push_back({{"key", f.key}, {"value", f.value}, {"enabled", f.enabled ? 1 : 0}});
-      j["formUrlEncoded"] = a;
+      j["formUrlEncoded"] = formFieldsToJson(b.fields);
     } else if constexpr (std::is_same_v<T, d::BodyMultipart>) {
       j["mode"] = w::kBodyMultipart;
       json a = json::array();
@@ -215,10 +236,7 @@ EditorBody bodyToEditor(const d::Body &body) {
       eb.content = b.text;
     } else if constexpr (std::is_same_v<T, d::BodyFormUrlEncoded>) {
       eb.mode = w::kBodyForm;
-      json a = json::array();
-      for (const auto &f : b.fields)
-        a.push_back({{"key", f.key}, {"value", f.value}, {"enabled", f.enabled ? 1 : 0}});
-      eb.content = a.dump(2);
+      eb.content = formFieldsToJson(b.fields).dump(2);
     } else if constexpr (std::is_same_v<T, d::BodyBinary>) {
       eb.mode = w::kBodyBinary;
       eb.content = json({{"filePath", b.filePath}}).dump(2);
@@ -248,14 +266,8 @@ d::Result<d::Body> bodyFromEditor(const std::string &mode, const std::string &co
     if (mode == w::kBodyJson) return d::Result<d::Body>::ok(d::Body::raw(d::RawSubtype::Json, content));
     if (mode == w::kBodyText) return d::Result<d::Body>::ok(d::Body::raw(d::RawSubtype::Text, content));
     if (mode == w::kBodyXml) return d::Result<d::Body>::ok(d::Body::raw(d::RawSubtype::Xml, content));
-    if (mode == w::kBodyForm) {
-      std::vector<d::FormField> fields;
-      auto j = parseGuarded(content, "[]");
-      if (j.is_array())
-        for (const auto &e : j)
-          if (e.is_object()) fields.push_back({gs(e, "key"), gs(e, "value"), gb(e, "enabled", true)});
-      return d::Result<d::Body>::ok(d::Body::formUrlEncoded(std::move(fields)));
-    }
+    if (mode == w::kBodyForm)
+      return d::Result<d::Body>::ok(d::Body::formUrlEncoded(formFieldsFromJson(parseGuarded(content, "{}"))));
     if (mode == w::kBodyBinary) {
       std::string fp = binaryFilePathFromEditor(content);
       if (fp.empty()) return d::Result<d::Body>::ok(d::Body::none());

@@ -28,7 +28,7 @@ d::Result<Payload> parse(d::TypeTag<d::WebSocketRequest>, const json &b) {
   if (auto it = b.find("onOpenSend"); it != b.end() && it->is_array())
     for (const auto &e : *it)
       if (e.is_string()) p.onOpenSend.push_back({p.defaultSendKind, e.get<std::string>()});
-  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "[]");
+  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "{}");
   if (!h) return d::Result<Payload>::fail(h.error());
   p.headers = h.take();
   auto a = serialFrom<d::Auth>(b, "auth", core::serial::jsonToAuth, "{\"type\":\"none\"}");

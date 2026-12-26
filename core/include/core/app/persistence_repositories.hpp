@@ -4,7 +4,6 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "core/infra/cache/cache.hpp"
@@ -60,6 +59,8 @@ class IEnvironmentRepository {
 public:
   virtual ~IEnvironmentRepository() = default;
   virtual std::vector<std::string> list() const = 0;
+  // Tells a failed load() of a missing env (normal for "Global") from one whose file is there but unreadable.
+  virtual bool exists(const std::string &name) const = 0;
   virtual core::Environment load(const std::string &name) const = 0;
   virtual void save(const core::Environment &) = 0;
   virtual void remove(const std::string &name) = 0;
@@ -68,6 +69,7 @@ class EnvironmentRepository final : public IEnvironmentRepository {
 public:
   explicit EnvironmentRepository(core::EnvironmentStore &s) : s_(s) {}
   std::vector<std::string> list() const override { return s_.list(); }
+  bool exists(const std::string &n) const override { return s_.exists(n); }
   core::Environment load(const std::string &n) const override { return s_.load(n); }
   void save(const core::Environment &e) override { s_.save(e); }
   void remove(const std::string &n) override { s_.remove(n); }
@@ -84,6 +86,7 @@ public:
   virtual void saveLastOpened(const std::string &relPath) = 0;
   virtual std::string getActiveEnv() const = 0;
   virtual void setActiveEnv(const std::string &name) = 0;
+  virtual void flush() = 0; // write the debounced state now (quit: destructors do not run)
 };
 class SessionRepository final : public ISessionRepository {
 public:
@@ -93,6 +96,7 @@ public:
   void saveLastOpened(const std::string &rel) override { s_.saveLastOpened(rel); }
   std::string getActiveEnv() const override { return s_.getActiveEnv(); }
   void setActiveEnv(const std::string &n) override { s_.setActiveEnv(n); }
+  void flush() override { s_.flush(); }
 
 private:
   core::SessionStore &s_;
@@ -103,11 +107,14 @@ public:
   virtual ~IAppConfigRepository() = default;
   virtual core::AppConfig load() const = 0;
   virtual void save(const core::AppConfig &) = 0;
+  // The settings file is there but could not be read: load() is answering with defaults.
+  virtual bool unreadable() const = 0;
 };
 class AppConfigRepository final : public IAppConfigRepository {
 public:
   explicit AppConfigRepository(core::AppConfigStore &s) : s_(s) {}
   core::AppConfig load() const override { return s_.load(); }
+  bool unreadable() const override { return s_.unreadable(); }
   void save(const core::AppConfig &c) override { s_.save(c); }
 
 private:

@@ -7,13 +7,14 @@
 #include <vector>
 
 #include "core/domain/common/result.hpp"
+#include "core/domain/common/trim.hpp"
 
 namespace core::domain {
 
 class Url {
 public:
   // Trims only. Empty is a valid DRAFT ("non-empty" is a send-time check); scheme is NOT enforced (may be `{{base}}/x`).
-  static Result<Url> create(std::string raw) { return Result<Url>::ok(Url(trim(std::move(raw)))); }
+  static Result<Url> create(std::string raw) { return Result<Url>::ok(Url(detail::trim(std::move(raw)))); }
 
   bool empty() const noexcept { return raw_.empty(); }
 
@@ -47,13 +48,6 @@ public:
 
 private:
   explicit Url(std::string raw) : raw_(std::move(raw)) {}
-
-  static std::string trim(std::string s) {
-    auto notspace = [](unsigned char c) { return !std::isspace(c); };
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), notspace));
-    s.erase(std::find_if(s.rbegin(), s.rend(), notspace).base(), s.end());
-    return s;
-  }
 
   std::string raw_;
 };

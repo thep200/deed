@@ -54,7 +54,11 @@ public:
   static std::unique_ptr<CoreApiClient> create(Config cfg);
   // Send-only client (no stores/cache) — for the CLI / e2e that only send.
   static std::unique_ptr<CoreApiClient> create();
-  ~CoreApiClient() override; // defined in composition_root.cpp (incomplete ThreadPool member)
+  // `senders` replace the native registry (tests drive the client with fakes).
+  static std::unique_ptr<CoreApiClient> create(Config cfg,
+                                               std::vector<std::unique_ptr<domain::IRequestSender>> senders);
+  // Cancels every in-flight execution, then blocks until each one has ended.
+  ~CoreApiClient() override;
 
   domain::Result<domain::RequestExecutionId>
   send(const domain::RequestModel &request, std::shared_ptr<domain::IRequestObserver> observer) override;
@@ -69,7 +73,7 @@ public:
   domain::Result<domain::GqlSchema> introspectGraphQl(const domain::RequestModel &) override;
 
   void setVariableScope(domain::VariableScope scope);
-  // Pull merged vars (Global <- active env) into the send scope; cached.
+  // Pull merged vars (Global <- active env) into the send scope; cached. An env file that will not load fails send().
   void refreshVariableScope();
   // True if a var in the send scope is still ciphertext -> the configured encryption key can't read it.
   bool hasUnreadableVars() const;
@@ -102,12 +106,13 @@ private:
   std::unique_ptr<core::SessionStore> ownSession_;
   std::unique_ptr<core::AppConfigStore> ownAppConfig_;
 
-  // Order matters: orchestrator_ is declared LAST so it is destroyed FIRST (may reference senders/clock/validator while sagas finish).
+  // Order matters: declared BEFORE orchestrator_ and the pools, so running sagas never outlive the senders/clock/validator they reference.
   std::vector<std::unique_ptr<domain::IRequestSender>> senders_;
   std::unique_ptr<domain::IClock> clock_;
   std::unique_ptr<domain::IJsonValidator> validator_;
   std::unique_ptr<domain::ITokenProvider> tokenProvider_; // OAuth2 (may be referenced by running sagas)
-  std::unique_ptr<domain::IVariableResolver> resolver_;
+  std::unique_ptr<domain::IVariableResolver> resolver_;     // lenient: export keeps a value the variables made invalid
+  std::unique_ptr<domain::IVariableResolver> sendResolver_; // strict: such a value fails the send
   std::unique_ptr<domain::IImportService> importer_; // pasted-command import (curl/grpcurl/graphql)
   std::unique_ptr<ICollectionRepository> collectionRepo_;
   std::unique_ptr<IEnvironmentRepository> envRepo_;
@@ -115,10 +120,12 @@ private:
   std::unique_ptr<IAppConfigRepository> appConfigRepo_;
   std::unique_ptr<IResponseCacheRepository> cacheRepo_;
   domain::VariableScope scope_; // active env bindings ({{var}} resolution happens at send())
+  std::string scopeError_;      // why scope_ is incomplete (an env that would not load); non-empty fails send()
   // Merged vars (Global <- active), cached per (epoch, activeEnv); env edit bumps epoch -> invalidate.
   struct VarsSnapshot {
     std::uint64_t epoch = 0;
     bool undecryptable = false;   // some value stayed ciphertext (wrong/missing encryption key)
+    std::string unreadableEnv;    // names each env whose file is there but would not load; empty = none
     std::string activeEnv;
     std::unordered_map<std::string, std::string> map;         // resolver view (active wins per key)
     std::vector<std::pair<std::string, std::string>> ordered; // aliasify view (active first, then non-shadowed Global)

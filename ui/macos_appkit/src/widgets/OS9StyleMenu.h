@@ -15,3 +15,5 @@
 // Pop a retro context menu anchored at `windowPoint` (window coords) in `anchor`'s window.
 // Runs the picked entry's action. Modeless overlay (dismiss: pick / click-away / Esc).
 void OS9ShowContextMenu(NSArray<OS9MenuEntry *> *entries, NSView *anchor, NSPoint windowPoint);
+// Close a context menu still open in `window` (its entries act on the selection, which the caller changed).
+void OS9DismissContextMenus(NSWindow *window);

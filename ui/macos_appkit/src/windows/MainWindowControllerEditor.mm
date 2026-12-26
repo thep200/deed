@@ -17,6 +17,8 @@
         else _apiClient->cancel(_apiExec);
     }
     _currentHandle = 0;                 // invalidate handle (a late callback != _currentHandle is dropped)
+    _streamToken++;                     // same for a stream: its late open/chunk/close carry the old token
+    _streaming = NO;
     [self finishSending];
 }
 
@@ -46,19 +48,29 @@
             MainWindowController *s2 = ws;
             if (!s2 || token != s2->_loadReqSeq) return;   // a different request was selected -> drop stale result
             if (!modelCopy) { [s2 toastWarn:N(errCopy.empty() ? "load failed" : errCopy)]; return; }
-            s2->_loadedBodyDrafts = std::move(draftsCopy);  // consumed by populateEditorsFromModel (no main reparse)
-            [s2 applyLoadedModel:*modelCopy rel:relCopy];
+            [s2 applyLoadedModel:*modelCopy drafts:std::move(draftsCopy) rel:relCopy];
         });
     });
 }
 
 // Apply the loaded model to the UI (runs on MAIN). Tear down the old request HERE (the old editor is
 // still intact at this point) -> autosave reads A's correct contents, not a cleared editor from a fast switch.
-- (void)applyLoadedModel:(const core::domain::RequestModel &)model rel:(NSString *)rel {
+- (void)applyLoadedModel:(const core::domain::RequestModel &)model
+                  drafts:(std::map<std::string, std::string>)drafts rel:(NSString *)rel {
     if (!_apiClient) return;
+    // The open request was selected again: its editors are newer than the file, a reload would drop unsaved edits.
+    if (_hasRequest && S(rel) == _currentRel) {
+        [self revealAndSelectRequestById:N(_currentId) relPath:rel];
+        return;
+    }
     BOOL switching = (_hasRequest && S(rel) != _currentRel);
     if (switching) {
-        [self autosaveCurrent];         // 1. A dirty -> autosave (editor A still intact)
+        // 1. A dirty -> autosave (editor A still intact). Failed + the user stays -> nothing of B is applied.
+        if (![self autosaveOrConfirmLeave]) {
+            OS9DismissContextMenus(_window);   // a menu opened for the row the selection is about to leave
+            [self revealAndSelectRequestById:N(_currentId) relPath:N(_currentRel)];   // highlight back, no reload
+            return;
+        }
         [self cancelInFlightForSwitch]; // 2. cancel A's in-flight request
         // 2b. commit + deactivate A's input context BEFORE clearing Scintilla.
         // Clearing content while the editor/response is still first responder = dangling input context -> crash
@@ -73,6 +85,7 @@
         _lastResp = core::domain::ApiResponse{};
         _hasResp = NO;
     }
+    _loadedBodyDrafts = std::move(drafts);   // consumed by populateEditorsFromModel (no main reparse)
     try {
         _model = model;
         _currentRel = rel.UTF8String;
@@ -228,12 +241,14 @@
     return YES;
 }
 
-// If the open request is among the deleted items -> CLOSE the editor so autosave does NOT recreate the file.
-// Match by stable id (fallback relPath).
+// If the open request is among the deleted items (or inside a deleted folder) -> CLOSE the editor so autosave
+// does NOT recreate the file. Match by stable id (fallback relPath).
 - (void)closeEditorIfDeleted:(NSArray<TreeItem *> *)deleted {
+    NSString *cur = N(_currentRel);
     for (TreeItem *t in deleted) {
         BOOL match = (_currentId.size() && t.requestId.length && S(t.requestId) == _currentId) ||
-                     (S(t.relPath) == _currentRel && !_currentRel.empty());
+                     (S(t.relPath) == _currentRel && !_currentRel.empty()) ||
+                     (t.isFolder && t.relPath.length && [cur hasPrefix:[t.relPath stringByAppendingString:@"/"]]);
         if (match) { _currentRel.clear(); _currentId.clear(); [self setHasRequest:NO]; return; }
     }
 }
@@ -255,25 +270,65 @@
     return out;
 }
 
-// Autosave all changes (no prompt). Bad JSON -> skip + light warning.
-- (void)autosaveCurrent {
-    if (!_hasRequest || !_apiClient || _currentRel.empty()) return;
-    if (![self resyncCurrentRelById]) return;     // request deleted/path-changed -> don't write back the old path
-    if (![self syncModelFromEditors:YES]) { [self toastWarn:StrToastAutosaveFailed]; return; }
-    if (!_model) return;
+// Autosave all changes (no prompt). Bad JSON -> skip + light warning. Returns that warning when NOT saved, else nil.
+- (NSString *)autosaveCurrent { return [self autosaveCurrentQuiet:NO]; }
+
+// quiet (app deactivated): a half-typed tab is normal there -> no toast for it, and the tree selection stays put.
+- (NSString *)autosaveCurrentQuiet:(BOOL)quiet {
+    if (!_hasRequest || !_apiClient || _currentRel.empty()) return nil;
+    if (![self resyncCurrentRelById]) {     // request deleted/path-changed -> don't write back the old path
+        // Its file is gone, yet edits it never received are still unsaved: the caller has to ask before dropping them.
+        BOOL edited = ![self syncModelFromEditors:YES] || !_model || !_savedModel || !(*_savedModel == *_model) ||
+                      _savedDrafts != [self collectBodyDrafts];
+        if (!edited) return nil;
+        if (!quiet) [self toastWarn:StrToastRequestGone];
+        return StrToastRequestGone;
+    }
+    if (![self syncModelFromEditors:YES]) {
+        if (!quiet) [self toastWarn:StrToastAutosaveFailed];
+        return StrToastAutosaveFailed;
+    }
+    if (!_model) return nil;
     // Perf: skip the disk write + tree refresh + reselect when nothing actually changed since
     // load/last-save. Compares the SYNCED model + body drafts (content-based, not a dirty flag) -> can't
     // miss a mutation and lose data; just avoids re-writing + rebuilding the tree on every request switch.
     std::map<std::string, std::string> drafts = [self collectBodyDrafts];
-    if (_savedModel && *_savedModel == *_model && _savedDrafts == drafts) return;
+    if (_savedModel && *_savedModel == *_model && _savedDrafts == drafts) return nil;
+    NSString *failure = nil;
+    NSMutableArray<NSString *> *selection = quiet ? [self selectedTreeRels] : nil;
+    NSString *oldRel = N(_currentRel);
     try { _currentRel = _apiClient->collection().saveRequest(_currentRel, *_model, drafts);  // filename may change (name/method sync)
           _apiClient->session().saveLastOpened(_currentRel);
           // Autosave touches only 1 request -> update its containing level, do NOT re-scan root + reloadData the whole tree.
           NSString *parentRel = [N(_currentRel) stringByDeletingLastPathComponent];
           [self refreshTreeLevel:parentRel];
-          [self reselectTreeByRel:N(_currentRel)];     // keep highlight (filename may change due to sync)
+          if (quiet) {
+              NSUInteger at = [selection indexOfObject:oldRel];
+              if (at != NSNotFound) selection[at] = N(_currentRel);
+              [self reselectTreeRels:selection];
+          } else {
+              [self reselectTreeByRel:N(_currentRel)];     // keep highlight (filename may change due to sync)
+          }
           _savedModel = *_model; _savedDrafts = std::move(drafts); }   // snapshot the just-persisted state
-    catch (...) {}
+    catch (const std::exception &e) { failure = [NSString stringWithFormat:StrFmtToastAutosaveError, N(e.what())]; }
+    catch (...) { failure = [NSString stringWithFormat:StrFmtToastAutosaveError, @"unknown error"]; }
+    if (failure) [self toastWarn:failure];
+    return failure;
+}
+
+// Autosave before the editors are discarded. NO = it failed and the user keeps the open request.
+- (BOOL)autosaveOrConfirmLeave {
+    NSString *unsaved = [self autosaveCurrent];
+    if (!unsaved) return YES;
+    if (NSApp.modalWindow) return NO;   // another dialog is already asking: stay, never stack a second question
+    return [self confirmLosingChanges:[NSString stringWithFormat:StrFmtConfirmLeaveUnsaved, unsaved]
+                                title:StrDlgCloseUnsaved
+                              buttons:@[ StrBtnStay, StrBtnDiscardChanges ]];
+}
+
+- (void)autosaveOnDeactivate {
+    if (_closeConfirmed || NSApp.modalWindow) return;   // closing (editors torn down) or in the middle of a dialog
+    [self autosaveCurrentQuiet:YES];
 }
 
 #pragma mark Editing

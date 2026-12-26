@@ -58,9 +58,11 @@ add_executable(deed MACOSX_BUNDLE
   src/windows/typeui/SoapTypeUi.mm
   src/windows/typeui/LdapTypeUi.mm
   src/windows/MainWindowController.mm
+  src/windows/MainWindowControllerTypeRender.mm
   src/windows/MainWindowControllerLayout.mm
   src/windows/MainWindowControllerWindow.mm
   src/windows/MainWindowControllerTree.mm
+  src/windows/MainWindowControllerTreeDrag.mm
   src/windows/MainWindowControllerTreeMenu.mm
   src/windows/MainWindowControllerEditor.mm
   src/windows/MainWindowControllerBodyTabs.mm

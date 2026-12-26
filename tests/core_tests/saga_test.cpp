@@ -5,6 +5,7 @@
 
 #include "core/app/request_orchestrator.hpp"
 #include "core/app/send_request_saga.hpp"
+#include "infra/platform/json_validator.hpp"
 #include "saga_fakes.hpp"
 
 using namespace core::domain;
@@ -87,6 +88,73 @@ static void test_validation_short_circuits() {
   const auto *f = obs.events.back().get<EvFailed>();
   SG_CHECK(f && f->error.kind == ErrorKind::Parse, "validate: EvFailed{Parse}");
   SG_CHECK(cache.puts == 0, "validate: no cache");
+}
+
+static RequestModel makeGraphQl(const std::string &variables) {
+  GraphQlRequest::Parts gp{Url::create("https://h/gql").take(), {}, {}, Auth::none(), GqlSubTransport::Http, ""};
+  gp.op.query = "query($id: ID) { node(id: $id) { id } }";
+  gp.op.variables = JsonText::of(variables);
+  RequestConfig cfg{Timeout::fromMillis(1000).take(), true};
+  return RequestModel::create(RequestId("req_gql"), "Q", 0, cfg, GraphQlRequest::create(gp).take()).take();
+}
+
+// Real validator on purpose: the fake answers the same for any text, so it cannot tell bad variables from good.
+static void test_graphql_variables_validated() {
+  FakeClock clock;
+  core::infra::JsonValidator validator;
+  struct Run { bool executed; std::vector<ResponseEvent> events; };
+  auto run = [&](const std::string &variables) {
+    FakeSender sender;
+    sender.type = RequestType::GraphQl;
+    sender.script = {completed()};
+    SendRequestSaga saga(RequestExecutionId("e_gql"), makeGraphQl(variables), {{&sender}, &clock, &validator, nullptr});
+    FakeObserver obs;
+    saga.run(obs);
+    return Run{sender.executed, obs.events};
+  };
+
+  for (const char *bad : {"{\"id\": ", "{id: 1}", "not json"}) {
+    Run r = run(bad);
+    const auto *f = r.events.empty() ? nullptr : r.events.back().get<EvFailed>();
+    SG_CHECK(!r.executed, "graphql: sender not invoked on invalid variables");
+    SG_CHECK(r.events.size() == 1 && f && f->error.kind == ErrorKind::Parse && !f->error.message.empty(),
+             "graphql: invalid variables -> one EvFailed{Parse} carrying the parser's message");
+  }
+  for (const char *good : {"{\"id\": \"7\"}", "{}", "", " \n\t"}) {
+    Run r = run(good);
+    SG_CHECK(r.executed && !r.events.empty() && r.events.back().is<EvCompleted>(),
+             "graphql: valid, empty or blank variables are sent");
+  }
+}
+
+// A check made before the saga (variables, environment) is reported through the same terminal event as its own.
+static void test_rejected_before_saga() {
+  FakeClock clock; FakeCache cache;
+  FakeSender sender; sender.script = {completed()};
+  SendRequestSaga saga(RequestExecutionId("e_rej"), makeHttp(), {{&sender}, &clock, nullptr, &cache},
+                       ApiError{ErrorKind::Parse, "ws.url: bad", {}});
+  FakeObserver obs;
+  saga.run(obs);
+  const auto *f = obs.events.empty() ? nullptr : obs.events.back().get<EvFailed>();
+  SG_CHECK(!sender.executed && cache.puts == 0, "rejected: nothing sent or cached");
+  SG_CHECK(obs.events.size() == 1 && f && f->error.kind == ErrorKind::Parse && f->error.message == "ws.url: bad",
+           "rejected: the given error is the only event");
+  SG_CHECK(saga.state() == SagaState::Failed, "rejected: state Failed");
+
+  SendRequestSaga cancelled(RequestExecutionId("e_rej2"), makeHttp(), {{&sender}, &clock, nullptr, nullptr},
+                            ApiError{ErrorKind::Parse, "ws.url: bad", {}});
+  cancelled.cancel();
+  FakeObserver obs2;
+  cancelled.run(obs2);
+  const auto *c = obs2.events.empty() ? nullptr : obs2.events.back().get<EvFailed>();
+  SG_CHECK(c && c->error.kind == ErrorKind::Cancelled, "rejected: a cancel before run still reports Cancelled");
+
+  RequestOrchestrator orch({{&sender}, &clock, nullptr, nullptr});
+  auto viaOrch = std::make_shared<FakeObserver>();
+  auto exec = orch.send(makeHttp(), viaOrch, ApiError{ErrorKind::Parse, "env: bad", {}});
+  const auto *o = viaOrch->events.empty() ? nullptr : viaOrch->events.back().get<EvFailed>();
+  SG_CHECK(exec.isOk() && !sender.executed && o && o->error.message == "env: bad",
+           "rejected: the orchestrator starts the execution and it only reports the error");
 }
 
 static void test_unsupported_type() {
@@ -192,6 +260,8 @@ int run_saga_tests() {
   test_sender_failure_no_cache();
   test_timeout_forwarded();
   test_validation_short_circuits();
+  test_graphql_variables_validated();
+  test_rejected_before_saga();
   test_unsupported_type();
   test_cancel_before_run();
   test_orchestrator_inline();

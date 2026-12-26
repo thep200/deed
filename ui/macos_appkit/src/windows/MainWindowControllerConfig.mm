@@ -70,8 +70,7 @@ static NSString *const kEnvNone = @"ENV";
 // "Manage env": save settings first, then switch to Environments; Back there returns to Settings.
 - (void)manageEnvClicked:(id)sender {
     if (!_apiClient) return;
-    OS9SafeEndEditing(_window, nil);
-    [self saveSettingsFromEditor];
+    if (![self commitConfigScreen]) return;   // not written (toasted): stay, Back from Environments reloads this editor
     _configReturnKind = 1;
     [self enterConfig:0];
 }
@@ -107,32 +106,58 @@ static NSString *const kEnvNone = @"ENV";
     [self relayout];
 }
 
+// Write the open Settings/Environments screen without leaving it. NO = not written (already toasted).
+- (BOOL)commitConfigScreen {
+    if (!_configMode || !_apiClient) return YES;
+    OS9SafeEndEditing(_window, nil);
+    if (_configKind == 0) return [_envVC save];
+    // A mistyped value raises and a write error throws: neither may escape into the close/quit path.
+    try { return [self saveSettingsFromEditor]; }
+    catch (const std::exception &e) { [self toastWarn:N(e.what())]; }
+    catch (...) { [self toastWarn:StrToastInvalidSettings]; }
+    return NO;
+}
+
+// Window or collection going away: commit the open screen + env edits a failed save left pending. Asks on failure; NO = stay.
+- (BOOL)commitConfigOrConfirm {
+    BOOL envShowing = (_configMode && _configKind == 0);
+    NSArray<NSString *> *buttons = @[ StrCancel, StrBtnCloseAnyway ];
+    if (![self commitConfigScreen] &&
+        ![self confirmLosingChanges:(envShowing ? StrConfirmCloseEnvUnsaved : StrConfirmCloseSettingsUnsaved)
+                              title:StrDlgConfigUnsaved buttons:buttons]) return NO;
+    if (!envShowing && [_envVC hasPendingEdits] && ![_envVC save] &&
+        ![self confirmLosingChanges:StrConfirmCloseEnvUnsaved title:StrDlgConfigUnsaved buttons:buttons]) return NO;
+    return YES;
+}
+
+// Back to the main screen; writes nothing (the caller committed the screen, or the user gave its edits up).
+- (void)leaveConfigScreen {
+    if (!_configMode) return;
+    OS9SafeEndEditing(_window, nil);   // a hidden view must not keep the input context -> crash in updateWindows
+    _configMode = NO;
+    _configReturnKind = 0;
+    _configPane.hidden = YES;
+    _mainPane.hidden = NO;
+    [self updateTitle];   // title bar -> current request name
+    [self relayout];
+}
+
 - (void)exitConfig:(id)sender {
     // Commit + release the editing field's input context (settings editor / env cell) BEFORE
     // hiding the config pane — otherwise the hidden view still holds the input context -> crash in updateWindows.
     OS9SafeEndEditing(_window, nil);
     // Auto-save on back, for whichever screen is open.
-    if (_apiClient) {
-        if (_configKind == 0) {
-            [_envVC save];
-            if (_configReturnKind == 1) {   // came from Settings -> Back returns there
-                _configReturnKind = 0;
-                [self refreshEnvButton];    // active env may have been renamed/deleted
-                [self toastOk:StrToastSaved];
-                [self enterConfig:1];
-                return;
-            }
-        } else {
-            [self saveSettingsFromEditor];
-        }
+    BOOL saved = [self commitConfigScreen];
+    if (_apiClient && _configKind == 0 && _configReturnKind == 1) {   // came from Settings -> Back returns there
+        _configReturnKind = 0;
+        [self refreshEnvButton];    // active env may have been renamed/deleted
+        if (saved) [self toastOk:StrToastSaved];
+        [self enterConfig:1];
+        return;
     }
-    _configMode = NO;
-    _configPane.hidden = YES;
-    _mainPane.hidden = NO;
     [self refreshEnvButton];
-    [self updateTitle];   // title bar -> current request name
-    [self relayout];
-    [self toastOk:StrToastSaved];
+    [self leaveConfigScreen];
+    if (saved) [self toastOk:StrToastSaved];
 }
 
 #pragma mark Proto source (gRPC)

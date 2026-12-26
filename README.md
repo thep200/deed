@@ -139,7 +139,7 @@ An environment file is just a list of keys:
     },
     {
       "key": "token",
-      "value": "enc:v1:9Xk2…",
+      "value": "enc:v2:9Xk2…",
       "enabled": 1,
       "secret": 1
     }
@@ -149,11 +149,15 @@ An environment file is just a list of keys:
 
 ## Secrets at rest
 
-Set `encryption_key` in Settings to any passphrase, then flip the **Enc** toggle on the aliases you want protected. Those values are written to disk as `enc:v1:<base64>` — AES-256-GCM, key derived with SHA-256 — so you can commit the whole collection without leaking tokens. Everything else stays plain text.
+Set `encryption_key` in Settings to any passphrase, then flip the **Enc** toggle on the aliases you want protected. Those values are written to disk as `enc:v2:<base64>` — AES-256-GCM, with the key stretched from your passphrase by PBKDF2-HMAC-SHA256 (600,000 iterations, random salt stored inside the value) — so you can commit the whole collection without leaking tokens. Everything else stays plain text.
 
 - Encryption is **per alias**: nothing happens to the rest of the file, and the toggle is the only thing that triggers it. Changing `encryption_key` later re-encrypts nothing — re-toggle **Enc** on the aliases you want moved to the new key.
 - Values whose plaintext hasn't changed keep their stored ciphertext byte for byte, so saving an environment doesn't churn the file in git.
-- Open the collection with the wrong (or no) passphrase and the value stays visible as `enc:v1:…` instead of being lost or blanked. Sending while a `{{var}}` is still unreadable shows a warning toast — the request goes out with the ciphertext in place, so fix the passphrase before trusting the result.
+- Values saved by earlier versions as `enc:v1:<base64>` (key = unsalted SHA-256 of the passphrase) are still read, and are never rewritten on their own. One moves to `enc:v2:` when its value changes or you re-toggle **Enc** on it. A collection only gets the stronger protection once no `enc:v1:` value is left in it, so re-toggle them all if the passphrase is short. Builds that predate `enc:v2:` can't read it, so update every machine that shares the collection.
+- Stretching the passphrase takes a fraction of a second, about once per app start; the key is then kept in memory, so the cost isn't paid per value.
+- Open the collection with the wrong (or no) passphrase and the value stays visible as `enc:v2:…` (or `enc:v1:…`) instead of being lost or blanked. Sending while a `{{var}}` is still unreadable shows a warning toast — the request goes out with the ciphertext in place, so fix the passphrase before trusting the result.
+- If a value can't be encrypted, the environment is not saved and a red toast says so; it is never written as plain text instead.
+- The app config (`~/Library/Application Support/deed/config.json`) is readable by your user only. If it can't be parsed, Deed starts with defaults and says so once; the next save moves the damaged file to `config.json.corrupt` beside it instead of overwriting it, so the passphrase can still be recovered by hand. An existing `config.json.corrupt` is never replaced, and a later damaged file is then not kept — remove it once you have what you need.
 
 > The passphrase itself lives in your local app config, never in the collection. Request files (OAuth2 client secrets, Kafka registry credentials, LDAP bind passwords, …) are still stored as plain text — put those in an environment alias and reference `{{var}}`.
 
@@ -185,14 +189,14 @@ Give the app 30 minutes hands-on and this will all click — but here's the refe
 
 Each request has editing tabs on the **left** and a read-only response on the **right**. Whatever you fill into the tabs is saved to one small JSON file per request, so you can keep an entire collection in a folder and sync it with git.
 
-> Files don't support comments. To turn a single line in **Headers**, **Query**, or **Metadata** on or off, set its `enabled` to `0` instead of deleting it.
+> Files don't support comments. To turn a single line in **Headers**, **Query**, **Metadata**, or **Form** off without deleting it, prefix its key with `//` (`"//X-Debug": "1"`); remove the prefix to turn it back on.
 
 ## How a send works
 
 Every request type follows the same path when you press **Send**:
 
 1. Deed reads the URL field and the left-hand tabs (bad JSON in a tab shows a toast and jumps you to the offending tab — nothing is sent).
-2. Every `{{key}}` is replaced with its value from the active environment.
+2. Every `{{key}}` is replaced with its value from the active environment. If that leaves a value the request can't hold (an `http://` base in a WebSocket or LDAP URL, an empty Kafka topic, …), or an environment file is there but can't be read, nothing is sent and the error names the field or the environment. A bearer token or basic-auth username the environment leaves blank is the exception: the request still goes out, with the `{{key}}` as typed.
 3. Auth is applied and disabled lines are dropped (an `oauth2` auth fetches its token here — cached, so only the first send of a session pays the extra round-trip).
 4. The request goes out on a background worker, so the UI never freezes and you can keep browsing the collection.
 
@@ -223,7 +227,7 @@ New requests start with the defaults from `.env` (`DEFAULT_TIMEOUT_MS`, `VERIFY_
 
 ## RESTFUL HTTP
 
-Paste a `curl` command straight into the URL field and Deed turns it into a new request automatically.
+Paste a `curl` command straight into the URL field and Deed turns it into a new request automatically. Short flags can be combined the way curl accepts them (`-sSL`, `-XPOST`, `-sH 'Accept: */*'`); flags Deed doesn't know are reported as skipped instead of failing the import.
 
 ### Request Body
 
@@ -239,16 +243,12 @@ JSON (default; `{}` = no body):
 
 Text / XML — sent verbatim, exactly as typed.
 
-Form (URL-encoded):
+Form (URL-encoded) — one `"key": "value"` line per field, `//` prefix = disabled:
 
 ```json
-[
-  {
-    "key": "",
-    "value": "",
-    "enabled": true
-  }
-]
+{
+  "//key": "value"
+}
 ```
 
 File - Binary:
@@ -261,21 +261,13 @@ File - Binary:
 
 ### Request Headers
 
-The **Headers** tab is a list of key/value lines. Duplicate keys are allowed. Set `enabled` to `0` to keep a line but skip sending it.
+The **Headers** tab is one flat JSON object, `"Name": "value"` per line. Prefix a key with `//` to keep the line but skip sending it. Keys are unique (a repeated key keeps the last value) and shown sorted. Files saved in the older `[{key,value,enabled}]` array form still load and are rewritten on the next save.
 
 ```json
-[
-  {
-    "key": "Content-Type",
-    "value": "application/json",
-    "enabled": 1
-  },
-  {
-    "key": "X-Debug",
-    "value": "1",
-    "enabled": 0
-  }
-]
+{
+  "//X-Debug": "1",
+  "Content-Type": "application/json"
+}
 ```
 
 ### Request Query
@@ -285,13 +277,9 @@ Deed auto parse and cut query in URL into tab for you.
 URL: localhost:8080/api/products?limit=1000
 
 ```json
-[
-  {
-    "enabled": 1,
-    "key": "limit",
-    "value": "1000"
-  }
-]
+{
+  "limit": "1000"
+}
 ```
 
 ### Request Auth
@@ -378,7 +366,7 @@ Server-Sent Events is simply an HTTP request that streams. Add an `Accept: text/
 **Tabs:**
 
 - **Message** — the request message as JSON (field names as in the `.proto`). For **client-streaming / bidi** methods, put a JSON **array** here — each element is sent as one message, e.g. `[{"n": 1}, {"n": 2}, {"n": 3}]`.
-- **Metadata** — key/value lines sent as gRPC metadata, same format as HTTP headers (`enabled: 0` to skip a line). Keys must be lowercase (`a-z 0-9 - _ .`). There is no Auth tab for gRPC: call-level auth **is** metadata — new requests come seeded with disabled example lines (`authorization: Bearer <token>`, `x-api-key`, `x-request-id`); flip `enabled` to `1` and fill in the value to send one. Channel security (TLS) is the `tls` flag in **Config**.
+- **Metadata** — key/value lines sent as gRPC metadata, same format as HTTP headers (`//` key prefix to skip a line). Keys must be lowercase (`a-z 0-9 - _ .`). There is no Auth tab for gRPC: call-level auth **is** metadata — new requests come seeded with disabled example lines (`//authorization`, `//x-api-key`, `//x-request-id`); drop the `//` and fill in the value to send one. Channel security (TLS) is the `tls` flag in **Config**.
 - **Config** — `timeout_ms` is the gRPC deadline; `tls` picks secure vs plaintext channel.
 
 **Responses** — unary and client-streaming show one JSON response. Server-streaming and bidi stream into the right pane message by message; press **Cancel** to hang up. Very long streams are truncated for safety after 100k events or 64 MB (tunable in `.env`: `STREAM_MAX_EVENTS`, `STREAM_MAX_BYTES_MB`).
@@ -408,7 +396,7 @@ You can also paste a `grpcurl` command into the URL field and Deed imports it as
 **Tabs:**
 
 - **Query** — the GraphQL document (`query { … }`, `mutation { … }`, or `subscription { … }`).
-- **Variables** — the variables object as JSON, e.g. `{"id": 42}`.
+- **Variables** — the variables object as JSON, e.g. `{"id": 42}`. Leave it empty or `{}` for none; anything that isn't valid JSON fails the send, like a JSON body.
 - **Headers / Auth** — same as HTTP.
 
 Queries and mutations are sent over HTTP and show one response. A **subscription** runs over WebSocket using the `graphql-transport-ws` protocol (the legacy `subscriptions-transport-ws` is also supported) and streams events into the right pane until you press **Cancel** — set `"subTransport": "ws"` in the saved request file to switch the transport over.
@@ -459,7 +447,7 @@ A **Prod / Cons** toggle next to the URL switches the request between producer a
   {
     "key": "user-42",
     "value": { "name": "deed" },
-    "headers": []
+    "headers": {}
   }
   ```
 
@@ -480,7 +468,7 @@ A **Prod / Cons** toggle next to the URL switches the request between producer a
     "retries": 3,
     "idempotence": false,
     "clientId": "deed",
-    "extra": []
+    "extra": {}
   }
   ```
 
@@ -505,7 +493,7 @@ One **Kafka** tab:
   "maxMessages": null,
   "pollTimeoutMs": 500,
   "clientId": "deed",
-  "extra": []
+  "extra": {}
 }
 ```
 

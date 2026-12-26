@@ -26,6 +26,7 @@
 #include "infra/transport/ldap/native_ldap_sender.hpp"
 
 #include <chrono>
+#include <exception>
 #include <functional>
 #include <map>
 #include <type_traits>
@@ -38,14 +39,23 @@ namespace core::app {
 namespace d = core::domain;
 
 namespace {
-// Enabled keys of one env, definition order. Missing/corrupt file -> nothing.
-void appendEnabledKeys(IEnvironmentRepository *env, const std::string &name, std::vector<core::EnvKey> &out) {
+// Enabled keys of one env, definition order. No file -> nothing; a file that will not load is named in `unreadable`.
+void appendEnabledKeys(IEnvironmentRepository *env, const std::string &name, std::vector<core::EnvKey> &out,
+                       std::string &unreadable) {
+  std::string why;
   try {
     core::Environment e = env->load(name);
     for (auto &k : e.keys)
       if (k.enabled) out.push_back(std::move(k));
+    return;
+  } catch (const std::exception &ex) {
+    why = ex.what();
   } catch (...) {
+    why = "unknown error";
   }
+  if (!env->exists(name)) return; // never saved, which is normal for Global
+  if (!unreadable.empty()) unreadable += "; ";
+  unreadable += "environment \"" + name + "\" could not be read: " + why;
 }
 // Global first, active wins per key; empty active value never shadows non-empty Global (grid saves "" for blanks).
 void mergeVarsMap(const std::vector<core::EnvKey> &globalKeys, const std::vector<core::EnvKey> &activeKeys,
@@ -113,16 +123,34 @@ core::CacheLimits buildCacheLimits(const CoreApiClient::Config &cfg) {
 }
 } // namespace
 
-CoreApiClient::~CoreApiClient() = default; // ThreadPool complete here -> can destroy the unique_ptr member
+// A parked stream never ends by itself and ~StreamPool waits for it -> cancel before the members go.
+CoreApiClient::~CoreApiClient() {
+  if (orchestrator_) orchestrator_->shutdown(); // null when create() threw half-way
+}
 
 std::unique_ptr<CoreApiClient> CoreApiClient::create() { return create(Config{}); }
 
 std::unique_ptr<CoreApiClient> CoreApiClient::create(Config cfg) {
+  std::vector<std::unique_ptr<d::IRequestSender>> senders;
+  senders.push_back(std::make_unique<infra::NativeHttpSender>());
+  senders.push_back(std::make_unique<infra::NativeGrpcSender>(buildGrpcStreamLimits(cfg)));
+  senders.push_back(std::make_unique<infra::NativeGraphQlSender>());
+  senders.push_back(std::make_unique<infra::WsSenderAdapter>(buildWsConfig(cfg)));
+  senders.push_back(std::make_unique<infra::KafkaSender>());
+  senders.push_back(std::make_unique<infra::NativeSoapSender>());
+  senders.push_back(std::make_unique<infra::NativeLdapSender>());
+  return create(std::move(cfg), std::move(senders));
+}
+
+std::unique_ptr<CoreApiClient>
+CoreApiClient::create(Config cfg, std::vector<std::unique_ptr<d::IRequestSender>> senders) {
   std::unique_ptr<CoreApiClient> c(new CoreApiClient());
   c->clock_ = std::make_unique<infra::SystemClock>();
   c->validator_ = std::make_unique<infra::JsonValidator>();
   c->tokenProvider_ = std::make_unique<infra::oauth2::OAuth2TokenProvider>(c->clock_.get());
   c->resolver_ = std::make_unique<infra::DomainVariableResolver>();
+  c->sendResolver_ =
+      std::make_unique<infra::DomainVariableResolver>(infra::DomainVariableResolver::OnInvalid::Fail);
   c->importer_ = std::make_unique<infra::ImportService>();
 
   // Own the stores + response cache (GUI path; CLI/tests with empty root are send-only).
@@ -146,13 +174,7 @@ std::unique_ptr<CoreApiClient> CoreApiClient::create(Config cfg) {
         c->ownAppConfig_.get(), buildCacheLimits(cfg), core::fsutil::join(cfg.collectionRoot, ".session"));
   }
 
-  c->senders_.push_back(std::make_unique<infra::NativeHttpSender>());
-  c->senders_.push_back(std::make_unique<infra::NativeGrpcSender>(buildGrpcStreamLimits(cfg)));
-  c->senders_.push_back(std::make_unique<infra::NativeGraphQlSender>());
-  c->senders_.push_back(std::make_unique<infra::WsSenderAdapter>(buildWsConfig(cfg)));
-  c->senders_.push_back(std::make_unique<infra::KafkaSender>());
-  c->senders_.push_back(std::make_unique<infra::NativeSoapSender>());
-  c->senders_.push_back(std::make_unique<infra::NativeLdapSender>());
+  c->senders_ = std::move(senders);
 
   std::vector<d::IRequestSender *> ptrs;
   for (auto &s : c->senders_) ptrs.push_back(s.get());
@@ -176,7 +198,10 @@ std::unique_ptr<CoreApiClient> CoreApiClient::create(Config cfg) {
   return c;
 }
 
-void CoreApiClient::setVariableScope(d::VariableScope scope) { scope_ = std::move(scope); }
+void CoreApiClient::setVariableScope(d::VariableScope scope) {
+  scope_ = std::move(scope);
+  scopeError_.clear();
+}
 
 std::shared_ptr<const CoreApiClient::VarsSnapshot> CoreApiClient::mergedVars() const {
   // Epoch read BEFORE load: racing edit -> next call rebuilds (never fresh-epoch/stale-data).
@@ -189,22 +214,26 @@ std::shared_ptr<const CoreApiClient::VarsSnapshot> CoreApiClient::mergedVars() c
   snap->activeEnv = active;
   if (envRepo_) {
     std::vector<core::EnvKey> globalKeys, activeKeys;
-    appendEnabledKeys(envRepo_.get(), core::kGlobalEnvName, globalKeys);
+    appendEnabledKeys(envRepo_.get(), core::kGlobalEnvName, globalKeys, snap->unreadableEnv);
     if (!active.empty() && active != core::kGlobalEnvName)
-      appendEnabledKeys(envRepo_.get(), active, activeKeys);
+      appendEnabledKeys(envRepo_.get(), active, activeKeys, snap->unreadableEnv);
     mergeVarsMap(globalKeys, activeKeys, snap->map);
     mergeVarsOrdered(globalKeys, activeKeys, snap->ordered);
     for (const auto &kv : snap->map)   // ciphertext left in scope -> the key can't read it
       if (core::EnvironmentStore::isEncryptedValue(kv.second)) { snap->undecryptable = true; break; }
   }
-  varsCache_ = snap;
+  // Not cached while an env is unreadable: repairing the file outside the app bumps no epoch.
+  if (snap->unreadableEnv.empty()) varsCache_ = snap;
+  else varsCache_.reset();
   return snap;
 }
 
 void CoreApiClient::refreshVariableScope() {
+  auto snap = mergedVars();
   d::VariableScope scope;
-  scope.values = mergedVars()->map;
+  scope.values = snap->map;
   scope_ = std::move(scope);
+  scopeError_ = snap->unreadableEnv;
 }
 
 bool CoreApiClient::hasUnreadableVars() const { return mergedVars()->undecryptable; }
@@ -245,12 +274,14 @@ IResponseCacheRepository &CoreApiClient::cache() const { return *cacheRepo_; }
 
 d::Result<d::RequestExecutionId>
 CoreApiClient::send(const d::RequestModel &request, std::shared_ptr<d::IRequestObserver> observer) {
-  // Resolver failure -> send unresolved rather than dropping the send.
-  if (resolver_) {
-    auto resolved = resolver_->resolve(request, scope_);
-    if (resolved.isOk()) return orchestrator_->send(resolved.value(), std::move(observer));
-  }
-  return orchestrator_->send(request, std::move(observer));
+  // Nothing goes out half-resolved: the execution starts, reports why as its terminal event, and sends nothing.
+  auto reject = [&](const std::string &why) {
+    return orchestrator_->send(request, std::move(observer), d::ApiError{d::ErrorKind::Parse, why, {}});
+  };
+  if (!scopeError_.empty()) return reject(scopeError_);
+  auto resolved = sendResolver_->resolve(request, scope_);
+  if (!resolved) return reject(resolved.error().message);
+  return orchestrator_->send(resolved.value(), std::move(observer));
 }
 d::Status CoreApiClient::cancel(d::RequestExecutionId exec) { return orchestrator_->cancel(exec); }
 d::Status CoreApiClient::cancelAll() { return orchestrator_->cancelAll(); }
@@ -265,7 +296,11 @@ d::Status CoreApiClient::validateJson(const d::JsonText &t) { return orchestrato
 
 d::Result<std::vector<d::GrpcMethodDescriptor>>
 CoreApiClient::listGrpcMethods(const d::GrpcRequest &g) {
-  auto resolved = resolveGrpcTarget(g, mergedVars()->map);
+  auto snap = mergedVars();
+  if (!snap->unreadableEnv.empty())
+    return d::Result<std::vector<d::GrpcMethodDescriptor>>::fail(
+        {d::ErrorCode::Parse, snap->unreadableEnv, ""});
+  auto resolved = resolveGrpcTarget(g, snap->map);
   std::string err;
   std::vector<d::GrpcMethodDescriptor> descs = grpcdesc::listGrpcMethods(resolved, err);
   if (!err.empty())
@@ -276,14 +311,15 @@ CoreApiClient::listGrpcMethods(const d::GrpcRequest &g) {
 d::Result<d::GqlSchema> CoreApiClient::introspectGraphQl(const d::RequestModel &request) {
   if (request.type() != d::RequestType::GraphQl)
     return d::Result<d::GqlSchema>::fail({d::ErrorCode::Validation, "not a graphql request", ""});
-  // Fresh env read (UI may skip refreshVariableScope); resolver failure -> proceed unresolved.
+  // Fresh env read (UI may skip refreshVariableScope); like send(), nothing goes out half-resolved.
+  auto snap = mergedVars();
+  if (!snap->unreadableEnv.empty())
+    return d::Result<d::GqlSchema>::fail({d::ErrorCode::Parse, snap->unreadableEnv, ""});
   d::VariableScope scope;
-  scope.values = mergedVars()->map;
-  d::RequestModel resolved = request;
-  if (resolver_) {
-    auto r = resolver_->resolve(request, scope);
-    if (r.isOk()) resolved = r.take();
-  }
+  scope.values = snap->map;
+  auto r = sendResolver_->resolve(request, scope);
+  if (!r) return d::Result<d::GqlSchema>::fail(r.error());
+  d::RequestModel resolved = r.take();
   // Introspection bypasses the saga, so OAuth2 materializes here too (Schema tab honors the Auth tab).
   if (const auto *oauth = d::oauth2Of(resolved)) {
     if (!tokenProvider_)

@@ -5,7 +5,7 @@
 namespace core::infra {
 
 // Stateless across calls: cancel hangs off the caller's token (linkCancel), never a member slot — one
-// instance serves every concurrent send. No close() override for the same reason.
+// instance serves every concurrent send.
 class NativeHttpSender final : public TypedSender<domain::HttpRequest> {
 protected:
   domain::Status executeTyped(const domain::RequestModel &resolved, const domain::HttpRequest &http,

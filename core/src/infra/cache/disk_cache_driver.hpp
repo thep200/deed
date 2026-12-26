@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "core/infra/cache/cache.hpp"
 
@@ -32,10 +33,14 @@ private:
         std::int64_t atime = 0;     // last-access tick (LRU; persisted to restore order after restart)
         std::list<std::string>::iterator lru;  // position in lru_ (front = most recently used)
     };
-    void loadIndex();               // trusts the index, no FS scan
-    void persistIndex() const;      // atomic rewrite + clear dirty_
+    void loadIndex();               // trusts the index for sizes
+    void reconcile();               // one readdir: delete record files the index lacks, drop entries without a file
+    void persistIndex() const;      // atomic rewrite + clear dirty_ (a failed write leaves it set)
     void touch(IndexEntry& e, const std::string& id);
     void evictToFit();
+    void forget(std::map<std::string, IndexEntry>::iterator it);   // out of index, LRU and usage; the file is untouched
+    bool listRecordIds(std::vector<std::string>& out) const;       // regular files directly in dir_; false = cannot list, or dir_ is a symlink
+    void removeFile(const std::string& id) const;                  // regular files only, never a directory or a symlink
     std::string fileFor(const std::string& id) const;
 
     mutable std::mutex mu_;
@@ -43,7 +48,7 @@ private:
     std::uint64_t cap_;
     std::uint64_t used_ = 0;
     std::int64_t tick_ = 0;         // incremented per access -> LRU order
-    mutable bool dirty_ = false;    // atime changed on get but not yet flushed (structural changes persist immediately)
+    mutable bool dirty_ = false;    // disk index is behind: atime changed on get, or a persist failed
     std::map<std::string, IndexEntry> index_;
     std::list<std::string> lru_;    // front = recently used, back = oldest
 };

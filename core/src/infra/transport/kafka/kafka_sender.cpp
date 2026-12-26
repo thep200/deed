@@ -13,13 +13,10 @@ d::Status KafkaSender::executeTyped(const d::RequestModel &resolved, const d::Ka
                                     d::IResponseSink &sink, const d::ICancellationToken &cancel) {
   const std::string bootstrap = k.brokers().toBootstrapServers();
   const auto requestTimeout = resolved.config().timeout.value();
+  const KafkaCall call{bootstrap, k.security(), sink, cancel, requestTimeout, registry_};
   k.match(overloaded{
-      [&](const d::KafkaProduceSpec &p) {
-        produce(bootstrap, k.security(), p, sink, cancel, requestTimeout, registry_);
-      },
-      [&](const d::KafkaConsumeSpec &c) {
-        consume(bootstrap, k.security(), c, sink, cancel, requestTimeout, registry_);
-      },
+      [&](const d::KafkaProduceSpec &p) { produce(call, p); },
+      [&](const d::KafkaConsumeSpec &c) { consume(call, c); },
   });
   return d::ok();
 }

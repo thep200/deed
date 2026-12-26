@@ -85,6 +85,13 @@ inline RequestModel makeHttpOAuth2() {
       .take();
 }
 
+inline RequestModel makeWs(const std::string &id) {
+  WebSocketRequest::Parts p{Url::createWithSchemes("ws://h/x", {"ws", "wss"}).take()};
+  RequestConfig cfg{Timeout::fromMillis(1000).take(), true};
+  return RequestModel::create(RequestId(id), "W", 0, cfg, WebSocketRequest::create(std::move(p)).take())
+      .take();
+}
+
 inline ResponseEvent completed() {
   ApiResponse r;
   r.statusCode = 200;

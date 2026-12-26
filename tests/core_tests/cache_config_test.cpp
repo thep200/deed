@@ -1,4 +1,3 @@
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -8,6 +7,7 @@
 #include "core/infra/cache/cache.hpp"
 #include "core/infra/persistence/stores.hpp"
 #include "app/cache_config.hpp" // detail::buildCacheConfig (core/src; white-box include path)
+#include "test_fs.hpp"
 
 namespace fs = std::filesystem;
 using namespace core;
@@ -27,14 +27,6 @@ static int g_fail = 0;
         if (_va == _vb) { ++g_pass; }                                      \
         else { ++g_fail; std::printf("  FAIL: %s  (%s:%d)\n", msg, __FILE__, __LINE__); } \
     } while (0)
-
-static std::string makeTempRoot() {
-    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    auto base = fs::temp_directory_path() / ("apiclient_test_" + std::to_string(stamp));
-    fs::remove_all(base);
-    fs::create_directories(base);
-    return base.string();
-}
 
 static ResponseRecord mkRec(size_t bodyLen, int status) {
     ResponseRecord r;
@@ -211,7 +203,7 @@ static void test_app_config_defaults(const std::string& root) {
 }
 
 int run_cache_config_tests() {
-    std::string root = makeTempRoot();
+    std::string root = testfs::makeTempRoot("cache_config");
 
     test_response_cache(root);
     test_cache_durability(root);

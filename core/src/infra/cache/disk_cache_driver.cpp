@@ -15,11 +15,33 @@ namespace core {
 
 namespace {
 const char* kIndexFile = "_index.json";
+constexpr char kRecordExt[] = ".json";
+constexpr std::size_t kRecordExtLen = sizeof(kRecordExt) - 1;
+constexpr std::size_t kMaxIdLen = 128;
+
+// A record file is "<id>.json" with id in [A-Za-z0-9_-]; a leading '_' is kept for the driver's own files.
+bool isRecordId(const std::string& id) {
+    if (id.empty() || id.size() > kMaxIdLen || id[0] == '_') return false;
+    for (const char c : id) {
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!plain) return false;
+    }
+    return true;
 }
 
+// Empty unless the name is exactly a record file name.
+std::string recordIdOf(const std::string& filename) {
+    if (filename.size() <= kRecordExtLen) return {};
+    const std::size_t stem = filename.size() - kRecordExtLen;
+    if (filename.compare(stem, kRecordExtLen, kRecordExt) != 0) return {};
+    std::string id = filename.substr(0, stem);
+    return isRecordId(id) ? id : std::string();
+}
+} // namespace
+
 std::string DiskCacheDriver::fileFor(const std::string& id) const {
-    // Ids are guaranteed filesystem-safe upstream (genId -> [a-z0-9]), so the filename IS the id — no sanitizing.
-    return (fs::path(dir_) / (id + ".json")).string();
+    // Only ever called with an isRecordId() id, so the filename IS the id — no sanitizing.
+    return (fs::path(dir_) / (id + kRecordExt)).string();
 }
 
 DiskCacheDriver::DiskCacheDriver(std::string dir, std::uint64_t capBytes)
@@ -27,6 +49,7 @@ DiskCacheDriver::DiskCacheDriver(std::string dir, std::uint64_t capBytes)
     std::error_code ec;
     fs::create_directories(dir_, ec);
     loadIndex();
+    reconcile();
 }
 
 DiskCacheDriver::~DiskCacheDriver() {
@@ -44,11 +67,12 @@ void DiskCacheDriver::loadIndex() {
         // Bind to a named variable: .items() on a temporary -> dangling iterator (nlohmann pitfall).
         nlohmann::json entries = j.value("entries", nlohmann::json::object());
         for (auto& [id, e] : entries.items()) {
+            if (!isRecordId(id)) continue;
             IndexEntry ie;
             ie.bytes = e.value("bytes", (std::uint64_t)0);
             ie.receivedAt = e.value("receivedAt", (std::int64_t)0);
             ie.atime = e.value("atime", (std::int64_t)0);
-            // Trust the index (no startup stat storm); a missing file self-heals lazily in get().
+            // Trust the index for sizes (no startup stat storm); reconcile() then matches it against one readdir.
             used_ += ie.bytes;
             index_[id] = ie;
         }
@@ -71,7 +95,52 @@ void DiskCacheDriver::persistIndex() const {
         entries[id] = {{"bytes", e.bytes}, {"receivedAt", e.receivedAt}, {"atime", e.atime}};
     nlohmann::json j{{"tick", tick_}, {"entries", entries}};
     try { fsutil::writeFileAtomic((fs::path(dir_) / kIndexFile).string(), j.dump()); dirty_ = false; }
-    catch (...) { /* index is a derived cache; write error -> ignore */ }
+    catch (...) { dirty_ = true; }   // index is a derived cache; write error -> stay quiet, flush() retries
+}
+
+bool DiskCacheDriver::listRecordIds(std::vector<std::string>& out) const {
+    std::error_code ec;
+    fs::path self(dir_);
+    if (!self.has_filename()) self = self.parent_path();   // a trailing separator would make lstat resolve a link
+    // A symlinked cache directory is somebody else's folder: its files are never enumerated for deletion.
+    if (!fs::is_directory(fs::symlink_status(self, ec))) return false;
+    fs::directory_iterator it(dir_, ec);
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code typeEc;
+        if (it->is_symlink(typeEc) || !it->is_regular_file(typeEc)) continue;
+        std::string id = recordIdOf(it->path().filename().string());
+        if (!id.empty()) out.push_back(std::move(id));
+    }
+    return !ec;
+}
+
+void DiskCacheDriver::removeFile(const std::string& id) const {
+    std::error_code ec;
+    const fs::path file = fileFor(id);
+    // lstat first: a directory or a symlink squatting on the name is not ours to delete.
+    if (fs::is_regular_file(fs::symlink_status(file, ec))) fs::remove(file, ec);
+}
+
+void DiskCacheDriver::forget(std::map<std::string, IndexEntry>::iterator it) {
+    used_ -= it->second.bytes;
+    lru_.erase(it->second.lru);
+    index_.erase(it);
+}
+
+void DiskCacheDriver::reconcile() {
+    std::vector<std::string> onDisk;
+    if (!listRecordIds(onDisk)) return;   // unlistable directory -> keep trusting the index
+    std::sort(onDisk.begin(), onDisk.end());
+    for (const auto& id : onDisk)
+        if (index_.find(id) == index_.end()) removeFile(id);
+    bool dropped = false;
+    for (auto it = index_.begin(); it != index_.end();) {
+        auto cur = it++;
+        if (std::binary_search(onDisk.begin(), onDisk.end(), cur->first)) continue;
+        forget(cur);
+        dropped = true;
+    }
+    if (dropped) persistIndex();
 }
 
 // Called on shutdown (dtors may not run on app terminate) so LRU order survives restart.
@@ -90,8 +159,7 @@ void DiskCacheDriver::evictToFit() {
     while (used_ > cap_ && !lru_.empty()) {
         const std::string victim = lru_.back();     // back = least recently accessed
         auto it = index_.find(victim);
-        std::error_code ec;
-        fs::remove(fileFor(victim), ec);
+        removeFile(victim);
         if (it != index_.end()) { used_ -= it->second.bytes; index_.erase(it); }
         lru_.pop_back();
     }
@@ -101,44 +169,43 @@ std::optional<ResponseRecord> DiskCacheDriver::get(const std::string& id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = index_.find(id);
     if (it == index_.end()) return std::nullopt;
+    std::optional<ResponseRecord> rec;
     std::string txt;
-    if (!fsutil::readFile(fileFor(id), txt)) {
-        used_ -= it->second.bytes;
-        lru_.erase(it->second.lru);
-        index_.erase(it);
+    if (fsutil::readFile(fileFor(id), txt)) {
+        try { rec = cachecodec::fromJson(txt); }
+        catch (...) {}
+    }
+    if (!rec) {                                       // gone or unparseable -> stop charging it, leave no file
+        removeFile(id);
+        forget(it);
         persistIndex();                               // structural change -> persist now
         return std::nullopt;
     }
-    try {
-        ResponseRecord rec = cachecodec::fromJson(txt);
-        it->second.atime = ++tick_;                   // last-access -> LRU (RAM only)
-        touch(it->second, id);
-        dirty_ = true;                                // no index write on every read; flush later
-        return rec;
-    } catch (...) { return std::nullopt; }
+    it->second.atime = ++tick_;                       // last-access -> LRU (RAM only)
+    touch(it->second, id);
+    dirty_ = true;                                    // no index write on every read; flush later
+    return rec;
 }
 
 bool DiskCacheDriver::put(const std::string& id, const ResponseRecord& r, std::uint64_t bytes) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (bytes > cap_) {                               // body > cap -> skip cache
+    if (!isRecordId(id)) return false;
+    bool stored = bytes <= cap_;                      // body > cap -> skip cache
+    if (stored) {
+        try { fsutil::writeFileAtomic(fileFor(id), cachecodec::toJson(r)); }
+        catch (...) { stored = false; }
+    }
+    if (!stored) {                                    // rejected -> the older record must not stay readable
+        removeFile(id);
         auto old = index_.find(id);
         if (old != index_.end()) {
-            std::error_code ec; fs::remove(fileFor(id), ec);
-            used_ -= old->second.bytes;
-            lru_.erase(old->second.lru);
-            index_.erase(old);
+            forget(old);
             persistIndex();
         }
         return false;
     }
-    try { fsutil::writeFileAtomic(fileFor(id), cachecodec::toJson(r)); }
-    catch (...) { return false; }
     auto it = index_.find(id);
-    if (it != index_.end()) {
-        used_ -= it->second.bytes;
-        lru_.erase(it->second.lru);
-        index_.erase(it);
-    }
+    if (it != index_.end()) forget(it);
     lru_.push_front(id);
     IndexEntry ie;
     ie.bytes = bytes;
@@ -154,20 +221,21 @@ bool DiskCacheDriver::put(const std::string& id, const ResponseRecord& r, std::u
 
 void DiskCacheDriver::remove(const std::string& id) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!isRecordId(id)) return;
     auto it = index_.find(id);
-    std::error_code ec;
-    fs::remove(fileFor(id), ec);
+    removeFile(id);
     if (it != index_.end()) {
-        used_ -= it->second.bytes;
-        lru_.erase(it->second.lru);
-        index_.erase(it);
+        forget(it);
         persistIndex();              // structural change -> persist now
     }
 }
 
 void DiskCacheDriver::clear() {
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& [id, e] : index_) { std::error_code ec; fs::remove(fileFor(id), ec); }
+    std::vector<std::string> ids;
+    listRecordIds(ids);              // also the record files no index entry knows
+    for (const auto& [id, e] : index_) ids.push_back(id);
+    for (const auto& id : ids) removeFile(id);
     index_.clear();
     lru_.clear();
     used_ = 0;

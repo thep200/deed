@@ -75,6 +75,21 @@ std::string httpMethodOf(const core::domain::RequestModel &m) {
   return core::domain::toString(std::get<core::domain::HttpRequest>(m.payload()).method());
 }
 
+// A copied folder must not share request ids with its source: findRelPathById would pick either copy.
+void rekeyCopiedRequests(const core::CollectionStore &store, const std::string &folderRel) {
+  for (const auto &child : store.scanLevel(folderRel)) { // a snapshot, so saveRequest may rename as we go
+    if (child.isFolder) {
+      rekeyCopiedRequests(store, child.relPath);
+      continue;
+    }
+    try {
+      core::domain::RequestModel m = store.loadRequest(child.relPath);
+      store.saveRequest(child.relPath, withIdName(m, genId(), m.name()));
+    } catch (const std::exception &) { // unreadable request: kept as copied, it cannot be opened either
+    }
+  }
+}
+
 } // namespace
 
 // 2-arg overload: preserve any UI body drafts already on disk (non-editor callers don't touch them).
@@ -208,7 +223,9 @@ std::string CollectionStore::duplicate(const std::string &relPath) const {
     fs::copy(src, dst, fs::copy_options::recursive, ec);
     if (ec)
       throw std::runtime_error("duplicate folder error: " + ec.message());
-    return fs::relative(dst, fs::path(root_)).generic_string();
+    std::string dstRel = fs::relative(dst, fs::path(root_)).generic_string();
+    rekeyCopiedRequests(*this, dstRel);
+    return dstRel;
   }
   core::domain::RequestModel m = loadRequest(relPath);
   m = withIdName(m, genId(), m.name() + " copy"); // new id to avoid collisions

@@ -175,3 +175,8 @@ void OS9ShowContextMenu(NSArray<OS9MenuEntry *> *entries, NSView *anchor, NSPoin
     [anchor.window makeFirstResponder:ov];
     [ov setNeedsDisplay:YES];
 }
+
+void OS9DismissContextMenus(NSWindow *window) {
+    for (NSView *v in [window.contentView.subviews copy])
+        if ([v isKindOfClass:[OS9ContextOverlay class]]) [(OS9ContextOverlay *)v dismiss];
+}

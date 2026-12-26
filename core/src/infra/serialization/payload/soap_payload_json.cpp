@@ -18,7 +18,7 @@ d::Result<Payload> parse(d::TypeTag<d::SoapRequest>, const json &b) {
   p.action = gs(b, "action");
   p.version = gs(b, "version", "1.1") == "1.2" ? d::SoapVersion::V1_2 : d::SoapVersion::V1_1;
   p.envelope = gs(b, "envelope");
-  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "[]");
+  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "{}");
   if (!h) return d::Result<Payload>::fail(h.error());
   p.headers = h.take();
   auto a = serialFrom<d::Auth>(b, "auth", core::serial::jsonToAuth, "{\"type\":\"none\"}");

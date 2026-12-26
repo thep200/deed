@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 
 #include <nlohmann/json.hpp>
@@ -26,6 +27,15 @@ std::string envDir(const std::string& root) { return fsutil::join(root, "environ
 std::string envFile(const std::string& root, const std::string& name) {
     return fsutil::join(envDir(root), name + ".json");
 }
+// Where a parse error sits; the parser's own message also quotes the text it stopped on, i.e. an env value.
+std::string jsonErrorPosition(const std::string& txt, std::size_t byte) {
+    std::size_t line = 1, col = 1;
+    for (std::size_t i = 0; i + 1 < byte && i < txt.size(); ++i) {
+        if (txt[i] == '\n') { ++line; col = 1; }
+        else ++col;
+    }
+    return "line " + std::to_string(line) + ", column " + std::to_string(col);
+}
 } // namespace
 
 std::vector<std::string> EnvironmentStore::list() const {
@@ -46,11 +56,20 @@ std::vector<std::string> EnvironmentStore::list() const {
     return out;
 }
 
+bool EnvironmentStore::exists(const std::string& name) const {
+    std::error_code ec;
+    return fs::status(envFile(root_, name), ec).type() != fs::file_type::not_found;
+}
+
 Environment EnvironmentStore::load(const std::string& name) const {
     std::string txt;
     if (!fsutil::readFile(envFile(root_, name), txt))
-        throw std::runtime_error("env not found: " + name);
-    Environment e = codec::envFromJson(codec::parseGuarded(txt));
+        throw std::runtime_error((exists(name) ? "env unreadable: " : "env not found: ") + name);
+    Environment e;
+    try { e = codec::envFromJson(codec::parseGuarded(txt)); }
+    catch (const nlohmann::json::parse_error& pe) {
+        throw std::runtime_error("env unreadable: " + name + ": not valid JSON (" + jsonErrorPosition(txt, pe.byte) + ")");
+    }
     e.name = name;   // the env name IS the filename (authoritative) — ignore any stale "name" inside the JSON
     if (appCfg_) {
         AppConfig cfg = appCfg_->load();
@@ -58,7 +77,7 @@ Environment EnvironmentStore::load(const std::string& name) const {
             for (auto& k : e.keys)
                 if (envcrypto::isEncrypted(k.value))
                     if (auto p = envcrypto::decrypt(k.value, cfg.encryptionKey)) k.value = *p;
-        // wrong/missing key -> value stays "enc:v1:..." (visible, not lost)
+        // wrong/missing key -> value stays "enc:vN:..." (visible, not lost)
     }
     return e;
 }

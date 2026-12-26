@@ -109,7 +109,10 @@
     NSMutableSet<NSString *> *parents = [NSMutableSet set];
     for (TreeItem *t in items) [parents addObject:[t.relPath stringByDeletingLastPathComponent]];
     for (TreeItem *t in items) [self purgeCacheAtRel:t.relPath isFolder:t.isFolder];
-    for (TreeItem *t in items) { try { _apiClient->collection().remove(t.relPath.UTF8String); } catch (...) {} }
+    for (TreeItem *t in items) {
+        try { _apiClient->collection().remove(t.relPath.UTF8String); }
+        catch (const std::exception &e) { [self toastWarn:N(e.what())]; }
+    }
     for (NSString *p in parents) [self refreshTreeLevel:p];   // only the affected parent levels
 }
 - (std::string)selectedFolderRel {
@@ -144,13 +147,20 @@
     NSInteger row = _tree.selectedRow; if (row < 0) return;
     [self promptRenameItem:[_tree itemAtRow:row]];
 }
+// A row's path after an autosave: saving the open request can rename its file (method/name sync) under its row.
+- (NSString *)liveRelOfItem:(TreeItem *)t {
+    BOOL isOpen = (!_currentId.empty() && t.requestId.length && S(t.requestId) == _currentId);
+    BOOL gone = ![[NSFileManager defaultManager] fileExistsAtPath:N(_root + "/" + S(t.relPath))];
+    return (isOpen && gone) ? N(_currentRel) : t.relPath;
+}
 - (void)dupSel:(id)s {
     NSInteger row = _tree.selectedRow; if (row < 0) return;
     TreeItem *t = [_tree itemAtRow:row];
     [self autosaveCurrent];   // flush current edits first (avoid dangling state)
-    NSString *parentRel = [t.relPath stringByDeletingLastPathComponent];
+    NSString *rel = [self liveRelOfItem:t];
+    NSString *parentRel = [rel stringByDeletingLastPathComponent];
     try {
-        std::string dupRel = _apiClient->collection().duplicate(t.relPath.UTF8String);
+        std::string dupRel = _apiClient->collection().duplicate(rel.UTF8String);
         [self refreshTreeLevel:parentRel];   // the copy is at the same level -> rescan only that level
         if (!t.isFolder) [self loadRequestAtRel:N(dupRel)];   // open the copy -> correct _currentRel
         [self toastOk:StrToastDuplicated];

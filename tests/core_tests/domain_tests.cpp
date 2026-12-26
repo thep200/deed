@@ -105,6 +105,9 @@ static void test_values() {
   CHECK(!Header::create("bad name", "v").isOk(), "header name token validated");
   auto h = Header::create("Content-Type", "application/json").value();
   CHECK(h.name() == "Content-Type" && h.enabled(), "header fields");
+  auto padded = Header::create(" \tX-Pad\r\n", " v ").value();
+  CHECK(padded.name() == "X-Pad" && padded.value() == " v ", "header name trimmed, value kept");
+  CHECK(Header::create("  ", "v", true).error().field == "header.name", "blank header name is empty after trim");
 
   HeaderList hl(std::vector<Header>{h, Header::create("X-Off", "1", false).value()});
   CHECK(hl.enabledOnly().size() == 1, "HeaderList enabledOnly");

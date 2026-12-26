@@ -24,10 +24,9 @@ static NSArray<NSDictionary *> *BodyModeTable(void);
 }
 // Body template per mode — does NOT wrap a "mode" key (the app holds the mode), but DOES include
 // hint keys so the user knows what to fill in.
-//   json -> raw JSON.   text -> empty.   xml -> empty <root>.   form -> 1 sample key/value entry.
+//   json -> raw JSON.   text -> empty.   xml -> empty <root>.   form -> 1 sample disabled ("//") key/value line.
 //   file -> object with a filePath key.
-static NSString *const kFormBodyTemplate =
-    @"[\n  {\n    \"key\": \"\",\n    \"value\": \"\",\n    \"enabled\": 0\n  }\n]";
+static NSString *const kFormBodyTemplate = @"{\n  \"//key\": \"value\"\n}";
 static NSString *const kFileBodyTemplate = @"{\n  \"filePath\": \"\"\n}";
 
 // SINGLE SOURCE for the Body dropdown: internal mode <-> option/label/template.
@@ -50,6 +49,8 @@ static NSArray<NSDictionary *> *BodyModeTable(void) {
 - (void)bodyButtonClicked:(OS9BevelButton *)b {
     NSInteger bi = [self bodyTabIndex];
     if (bi == NSNotFound) return;
+    // From another tab: go straight to Body in its current mode; the options open on a click while Body is active.
+    if (_activeReqTab != bi) { [self selectReqTab:bi]; return; }
     NSMutableArray<NSString *> *opts = [NSMutableArray array];
     NSMutableArray<NSString *> *modes = [NSMutableArray array];
     for (NSDictionary *d in BodyModeTable()) { [opts addObject:d[@"opt"]]; [modes addObject:d[@"mode"]]; }

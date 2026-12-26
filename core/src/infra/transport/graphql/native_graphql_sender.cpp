@@ -3,6 +3,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -50,6 +51,23 @@ struct GqlStreamSink final : core::IStreamSink {
   }
 };
 
+// close() of ONE subscription: trips that call's token (terminal = Cancelled) and closes that call's socket.
+class SubscriptionControl final : public d::ISessionControl {
+public:
+  SubscriptionControl(std::shared_ptr<core::WsSession> session, std::shared_ptr<core::CancelToken> token)
+      : session_(std::move(session)), token_(std::move(token)) {}
+
+  d::Status close(int code, std::string reason) override {
+    token_->cancel();
+    core::wsRequestClose(session_, code ? code : 1000, reason);
+    return d::ok();
+  }
+
+private:
+  const std::shared_ptr<core::WsSession> session_;
+  const std::shared_ptr<core::CancelToken> token_;
+};
+
 } // namespace
 
 d::Status NativeGraphQlSender::executeTyped(const d::RequestModel &resolved,
@@ -76,11 +94,7 @@ d::Status NativeGraphQlSender::runSubscription(const d::RequestModel &resolved,
   auto token = core::linkCancel(cancel);
   // Cancel must also break a subscription still stuck in the WS handshake -> ask the session to close.
   cancel.onCancel([session] { core::wsRequestClose(session, 1000, "cancelled"); });
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    wsSession_ = session;
-    wsToken_ = token;
-  }
+  sink.bindSession(std::make_shared<SubscriptionControl>(session, token));
 
   GqlStreamSink gsink;
   gsink.sink = &sink;
@@ -101,9 +115,6 @@ d::Status NativeGraphQlSender::runSubscription(const d::RequestModel &resolved,
   auto wurl = d::Url::createWithSchemes(dg.url().raw(), {"ws", "wss"});
   if (!wurl) {
     sink.emit(d::ResponseEvent(d::EvFailed{{d::ErrorKind::Parse, wurl.error().message, {}}}));
-    std::lock_guard<std::mutex> lk(mu_);
-    wsSession_.reset();
-    wsToken_.reset();
     return d::ok();
   }
   // Parts holds a Url (no default ctor) -> brace-init in member order.
@@ -115,21 +126,12 @@ d::Status NativeGraphQlSender::runSubscription(const d::RequestModel &resolved,
       {},
       d::WsSendKind::Text};
   auto wreq = d::WebSocketRequest::create(std::move(wp));
+  if (!wreq) {
+    sink.emit(d::ResponseEvent(d::EvFailed{{d::ErrorKind::Parse, wreq.error().message, {}}}));
+    return d::ok();
+  }
 
   core::wsRunProtocol(wreq.value(), hooks, session, "gqlsub", token); // blocks for the subscription lifetime
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    wsSession_.reset();
-    wsToken_.reset();
-  }
-  return d::ok();
-}
-
-// Only the subscription needs routing here; an HTTP query/mutation is cancelled through its own token.
-d::Status NativeGraphQlSender::close(int code, std::string reason) {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (wsToken_) wsToken_->cancel();
-  if (wsSession_) core::wsRequestClose(wsSession_, code ? code : 1000, reason);
   return d::ok();
 }
 

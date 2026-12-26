@@ -146,6 +146,15 @@ extern NSString *const StrFmtConfirmDelete;        // "Do you want to delete \"%
 extern NSString *const StrFmtConfirmDeleteMulti;   // "Do you want to delete %lu selected items?"
 extern NSString *const StrFmtConfirmDeleteEnv;     // "Do you want to delete environment \"%@\"?"
 extern NSString *const StrFmtConfirmDeleteAlias;   // "Do you want to delete alias \"%@\"?"
+extern NSString *const StrDlgCloseUnsaved;         // close-with-unsaved-request dialog title
+extern NSString *const StrBtnCloseAnyway;
+extern NSString *const StrFmtConfirmCloseUnsaved;  // "%@\n\nClose anyway and lose ...?"  (autosave warning)
+extern NSString *const StrBtnStay;
+extern NSString *const StrBtnDiscardChanges;
+extern NSString *const StrFmtConfirmLeaveUnsaved;  // "%@\n\nLeave this request and lose ...?"  (autosave warning)
+extern NSString *const StrDlgConfigUnsaved;        // close with an unsaved Settings/Environments screen: title
+extern NSString *const StrConfirmCloseSettingsUnsaved;
+extern NSString *const StrConfirmCloseEnvUnsaved;
 
 #pragma mark - Dialog: Environments grid
 extern NSString *const StrDlgInvalidTitle;
@@ -176,6 +185,7 @@ extern NSString *const StrToastSaved;
 extern NSString *const StrToastRenamed;
 extern NSString *const StrToastDuplicated;
 extern NSString *const StrToastInvalidSettings;
+extern NSString *const StrToastConfigUnreadable;   // startup: config.json exists but did not parse (AppConfigStore::unreadable)
 extern NSString *const StrToastEncKeyInvalid;   // env value stayed ciphertext -> wrong/missing key
 extern NSString *const StrToastCancelForced;    // core never settled after Cancel -> UI released anyway
 extern NSString *const StrToastAutosaveFailed;
@@ -206,9 +216,14 @@ extern NSString *const StrFmtToastEnv;
 extern NSString *const StrFmtToastNotFound;
 extern NSString *const StrFmtToastInvalidJsonTab;
 extern NSString *const StrFmtToastImportFailed;
+extern NSString *const StrFmtToastImportSkipped;   // "Import skipped:%@"  (" flag" per skipped entry)
 extern NSString *const StrFmtToastImportedCreated;
 extern NSString *const StrFmtToastReplaced;
 extern NSString *const StrFmtToastListRpcs;
 extern NSString *const StrFmtToastFetchSchema;
 extern NSString *const StrFmtToastCreated;
+extern NSString *const StrFmtToastAutosaveError;   // "Autosave failed: %@"
 extern NSString *const StrFmtVarRenamed;
+extern NSString *const StrFmtEnvSaveFailed;        // "Environment not saved: %@"  (env: reason; ...)
+extern NSString *const StrFmtEnvRemoveFailed;      // "%@: not deleted"  (one entry of the list above)
+extern NSString *const StrFmtEnvLoadFailed;        // "Could not read environment: %@"  (env, ...)

@@ -63,25 +63,58 @@ struct Target {
 
 Target parseTarget(const std::string &raw);
 
-bool openConn(const Target &t, Clock::time_point deadline, bool verifyTls, bool startTls,
-              CancelToken &tok, FdAbort &ab, Conn &out, d::ErrorKind &kind, std::string &msg);
+// Cancel plumbing of ONE execute(): blocking steps poll tok/deadline, new sockets register in ab.
+struct Ctx {
+  CancelToken &tok;
+  FdAbort &ab;
+  Clock::time_point deadline;
+};
+
+// Failure slot: the step that returns false has filled it.
+struct Failure {
+  d::ErrorKind kind = d::ErrorKind::Internal;
+  std::string msg;
+};
+
+// Protocol answer of a bind or a search; rc can be an LDAP error even when the step returned true.
+struct Reply {
+  int rc = 0;
+  std::string diag;
+};
+
+bool openConn(const Target &t, bool verifyTls, bool startTls, const Ctx &ctx, Conn &out, Failure &fail);
 
 enum class Wait { Msg, Cancelled, Deadline, Error };
 
-Wait waitMsg(LDAP *ld, int msgid, int all, CancelToken &tok, Clock::time_point deadline,
-             LDAPMessage **out, std::string &err);
+Wait waitMsg(LDAP *ld, int msgid, int all, const Ctx &ctx, LDAPMessage **out, std::string &err);
 
 std::string errText(int rc, const std::string &diag);
 
-bool pumpFail(Wait w, const std::string &err, d::ErrorKind &kind, std::string &msg);
+bool pumpFail(Wait w, const std::string &err, Failure &fail);
 
-bool simpleBind(Conn &c, const std::string &dn, const std::string &pw, CancelToken &tok,
-                Clock::time_point deadline, int &rc, std::string &diag, d::ErrorKind &kind,
-                std::string &msg);
+bool simpleBind(Conn &c, const std::string &dn, const std::string &pw, const Ctx &ctx, Reply &reply,
+                Failure &fail);
 
-bool runSearch(Conn &c, const d::LdapRequest &l, const std::string &filter, int sizeLimit,
-               bool wantEntries, int pageSize, CancelToken &tok, Clock::time_point deadline,
-               json *outEntries, int &count, int &rc, std::string &diag, int *pagesOut,
-               d::ErrorKind &kind, std::string &msg);
+// What every page of one search asks for; fixed across pages.
+struct PageQuery {
+  Conn &c;
+  const d::LdapRequest &l;
+  const std::string &filter;
+  int sizeLimit;
+  bool wantEntries;
+  int pageSize;
+  const Ctx &ctx;
+};
+
+// Where the pages report; entries and pages may be null.
+struct PageOut {
+  json *entries;
+  int &count;
+  int *pages;
+  Reply &reply;
+  Failure &fail;
+};
+
+bool runSearch(PageQuery q, const PageOut &out);
 
 } // namespace core::infra::ldap_detail

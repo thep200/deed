@@ -1,11 +1,9 @@
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 
 #include "core/app/core_api_client.hpp"
 #include "core/domain/request/request_model.hpp" // build domain models directly for gql/sse/ws
@@ -142,128 +140,173 @@ int sendDomain(CoreApiClient &client, const d::RequestModel &m, int streamSecs) 
   return obs->ok() ? 0 : 1;
 }
 
+// Client with stores for <root>; an unreadable settings file means defaults, so no key decrypts the env secrets.
+std::unique_ptr<CoreApiClient> openCollection(const char *root) {
+  auto client = CoreApiClient::create(CoreApiClient::Config{root});
+  if (*root && client->appConfig().unreadable()) // an empty root builds a send-only client: no stores to ask
+    std::cerr << "warning: app settings file is unreadable, using defaults (no encryption key)\n";
+  return client;
+}
+
+int cmdTree(int, char **argv) {
+  auto client = openCollection(argv[2]);
+  printTree(client->collection().scanTree(), 0);
+  return 0;
+}
+
+int cmdSend(int argc, char **argv) {
+  auto client = openCollection(argv[2]);
+  auto m = client->collection().loadRequest(argv[3]);
+  std::cout << "Sending: " << m.name() << " (" << core::toString(m.type()) << ")\n";
+  return sendDomain(*client, m, argc >= 5 ? std::atoi(argv[4]) : 8);
+}
+
+int cmdResolve(int argc, char **argv) {
+  auto client = openCollection(argv[2]);
+  std::cout << client->resolvePreview(joinArgs(argc, argv, 3)) << "\n";
+  return 0;
+}
+
+int cmdGrpcList(int, char **argv) {
+  auto client = CoreApiClient::create();
+  core::domain::GrpcRequest::Parts p;
+  p.target = argv[2]; // protoSource defaults to reflection
+  auto res = client->listGrpcMethods(core::domain::GrpcRequest::create(std::move(p)).take());
+  if (!res.isOk()) { std::cerr << "reflection error: " << res.error().message << "\n"; return 1; }
+  for (const auto &m : res.value())
+    std::cout << m.service << "/" << m.method << "  [" << core::domain::toString(m.type) << "]\n";
+  return 0;
+}
+
+int cmdGql(int argc, char **argv) {
+  auto client = CoreApiClient::create();
+  d::GraphQlOperation op;
+  op.query = joinArgs(argc, argv, 3);
+  d::GraphQlRequest::Parts gp{d::Url::create(argv[2]).take(), op, d::HeaderList{}, d::Auth::none(),
+                              d::GqlSubTransport::Http, ""};
+  auto gql = d::GraphQlRequest::create(std::move(gp));
+  if (!gql) { std::cerr << "model error: " << gql.error().message << "\n"; return 1; }
+  auto m = d::RequestModel::create(d::RequestId(""), "CLI GraphQL", 0,
+                                   d::RequestConfig{d::Timeout::fromMillis(1800000).take(), true},
+                                   gql.take())
+               .take();
+  std::cout << "GraphQL: " << argv[2] << "\n";
+  return sendDomain(*client, m, 8);
+}
+
+int cmdSse(int argc, char **argv) {
+  auto client = CoreApiClient::create();
+  std::vector<d::Header> hs;
+  hs.push_back(d::Header::create("Accept", "text/event-stream").take()); // SSE trigger
+  d::HttpRequest::Parts hp{d::HttpMethod::Get, d::Url::create(argv[2]).take(), d::PathVariableList{},
+                           d::QueryParamList{}, d::HeaderList{std::move(hs)}, d::Body::none(),
+                           d::Auth::none()};
+  auto m = d::RequestModel::create(d::RequestId(""), "CLI SSE", 0,
+                                   d::RequestConfig{d::Timeout::fromMillis(1800000).take(), true},
+                                   d::HttpRequest::create(std::move(hp)).take())
+               .take();
+  std::cout << "SSE: " << argv[2] << "\n";
+  return sendDomain(*client, m, argc >= 4 ? std::atoi(argv[3]) : 4);
+}
+
+int cmdWs(int argc, char **argv) {
+  auto client = CoreApiClient::create();
+  d::WebSocketRequest::Parts wp{d::Url::create(argv[2]).take()};
+  std::string msg = argc >= 4 ? joinArgs(argc, argv, 3) : std::string();
+  if (!msg.empty()) wp.onOpenSend.push_back({d::WsSendKind::Text, msg});
+  auto ws = d::WebSocketRequest::create(std::move(wp));
+  if (!ws) { std::cerr << "model error: " << ws.error().message << "\n"; return 1; }
+  auto m = d::RequestModel::create(d::RequestId(""), "CLI WebSocket", 0,
+                                   d::RequestConfig{d::Timeout::fromMillis(1800000).take(), true},
+                                   ws.take())
+               .take();
+  std::cout << "Connecting: " << argv[2] << "\n";
+  return sendDomain(*client, m, 8);
+}
+
+int cmdValidate(int argc, char **argv) {
+  auto client = CoreApiClient::create();
+  auto st = client->validateJson(d::JsonText::of(joinArgs(argc, argv, 2)));
+  if (st.isOk()) { std::cout << "JSON OK\n"; return 0; }
+  std::cout << "JSON error: " << st.error().message << "\n";
+  return 1;
+}
+
+int cmdImportCurl(int argc, char **argv) {
+  core::CurlImporter imp;
+  auto r = imp.parse(joinArgs(argc, argv, 2));
+  if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
+  const auto &h = std::get<core::domain::HttpRequest>(r.model->payload());
+  std::cout << "Imported HTTP OK: " << core::domain::toString(h.method()) << " " << h.url().raw()
+            << "\n  headers=" << h.headers().size() << " params=" << h.params().size()
+            << " unknown=" << r.unknown.size() << "\n";
+  for (const auto &u : r.unknown) std::cout << "  skipped: " << u << "\n";
+  return 0;
+}
+
+int cmdImportGrpc(int argc, char **argv) {
+  core::GrpcImporter imp;
+  auto r = imp.parse(joinArgs(argc, argv, 2));
+  if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
+  const auto &g = std::get<core::domain::GrpcRequest>(r.model->payload());
+  std::cout << "Imported gRPC OK: target=" << g.target() << " (Service/Method picked after import)\n";
+  return 0;
+}
+
+int cmdImportLdap(int argc, char **argv) {
+  core::LdapImporter imp;
+  auto r = imp.parse(joinArgs(argc, argv, 2));
+  if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
+  const auto &l = std::get<core::domain::LdapRequest>(r.model->payload());
+  std::cout << "Imported LDAP OK: " << l.url().raw() << (l.startTls() ? " (StartTLS)" : "")
+            << "\n  bindDn=" << l.bindDn() << " baseDn=" << l.baseDn()
+            << " scope=" << core::domain::toString(l.scope())
+            << "\n  filter=" << core::domain::composeLdapFilter(l.filter(), l.group())
+            << "\n  attrs=" << l.attributes().size() << " sizeLimit=" << l.sizeLimit()
+            << " timeLimit=" << l.timeLimit() << " pageSize=" << l.pageSize() << "\n";
+  for (const auto &u : r.unknown) std::cout << "  skipped: " << u << "\n";
+  return 0;
+}
+
+int cmdImportGraphql(int argc, char **argv) {
+  core::GraphQlImporter imp;
+  auto r = imp.parse(joinArgs(argc, argv, 2));
+  if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
+  const auto &g = std::get<core::domain::GraphQlRequest>(r.model->payload());
+  std::cout << "Imported GraphQL OK: query: " << g.op().query << "\n";
+  return 0;
+}
+
+// minArgc counts the program name and the command; fewer arguments fall through to usage().
+struct Command {
+  const char *name;
+  int minArgc;
+  int (*run)(int argc, char **argv);
+};
+
+const Command kCommands[] = {
+    {"tree", 3, cmdTree},
+    {"send", 4, cmdSend},
+    {"resolve", 4, cmdResolve},
+    {"grpc-list", 3, cmdGrpcList},
+    {"gql", 4, cmdGql},
+    {"sse", 3, cmdSse},
+    {"ws", 3, cmdWs},
+    {"validate", 3, cmdValidate},
+    {"import-curl", 3, cmdImportCurl},
+    {"import-grpc", 3, cmdImportGrpc},
+    {"import-ldap", 3, cmdImportLdap},
+    {"import-graphql", 3, cmdImportGraphql},
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
   if (argc < 2) return usage();
   std::string cmd = argv[1];
   try {
-    if (cmd == "tree" && argc >= 3) {
-      auto client = CoreApiClient::create(CoreApiClient::Config{argv[2]});
-      printTree(client->collection().scanTree(), 0);
-      return 0;
-    }
-    if (cmd == "send" && argc >= 4) {
-      auto client = CoreApiClient::create(CoreApiClient::Config{argv[2]});
-      auto m = client->collection().loadRequest(argv[3]);
-      std::cout << "Sending: " << m.name() << " (" << core::toString(m.type()) << ")\n";
-      return sendDomain(*client, m, argc >= 5 ? std::atoi(argv[4]) : 8);
-    }
-    if (cmd == "resolve" && argc >= 4) {
-      auto client = CoreApiClient::create(CoreApiClient::Config{argv[2]});
-      std::cout << client->resolvePreview(joinArgs(argc, argv, 3)) << "\n";
-      return 0;
-    }
-    if (cmd == "grpc-list" && argc >= 3) {
-      auto client = CoreApiClient::create();
-      core::domain::GrpcRequest::Parts p;
-      p.target = argv[2]; // protoSource defaults to reflection
-      auto res = client->listGrpcMethods(core::domain::GrpcRequest::create(std::move(p)).take());
-      if (!res.isOk()) { std::cerr << "reflection error: " << res.error().message << "\n"; return 1; }
-      for (const auto &m : res.value())
-        std::cout << m.service << "/" << m.method << "  [" << core::domain::toString(m.type) << "]\n";
-      return 0;
-    }
-    if (cmd == "gql" && argc >= 4) {
-      auto client = CoreApiClient::create();
-      d::GraphQlOperation op;
-      op.query = joinArgs(argc, argv, 3);
-      d::GraphQlRequest::Parts gp{d::Url::create(argv[2]).take(), op, d::HeaderList{}, d::Auth::none(),
-                                  d::GqlSubTransport::Http, ""};
-      auto gql = d::GraphQlRequest::create(std::move(gp));
-      if (!gql) { std::cerr << "model error: " << gql.error().message << "\n"; return 1; }
-      auto m = d::RequestModel::create(d::RequestId(""), "CLI GraphQL", 0,
-                                       d::RequestConfig{d::Timeout::fromMillis(1800000).take(), true},
-                                       gql.take())
-                   .take();
-      std::cout << "GraphQL: " << argv[2] << "\n";
-      return sendDomain(*client, m, 8);
-    }
-    if (cmd == "sse" && argc >= 3) {
-      auto client = CoreApiClient::create();
-      std::vector<d::Header> hs;
-      hs.push_back(d::Header::create("Accept", "text/event-stream").take()); // SSE trigger
-      d::HttpRequest::Parts hp{d::HttpMethod::Get, d::Url::create(argv[2]).take(), d::PathVariableList{},
-                               d::QueryParamList{}, d::HeaderList{std::move(hs)}, d::Body::none(),
-                               d::Auth::none()};
-      auto m = d::RequestModel::create(d::RequestId(""), "CLI SSE", 0,
-                                       d::RequestConfig{d::Timeout::fromMillis(1800000).take(), true},
-                                       d::HttpRequest::create(std::move(hp)).take())
-                   .take();
-      std::cout << "SSE: " << argv[2] << "\n";
-      return sendDomain(*client, m, argc >= 4 ? std::atoi(argv[3]) : 4);
-    }
-    if (cmd == "ws" && argc >= 3) {
-      auto client = CoreApiClient::create();
-      d::WebSocketRequest::Parts wp{d::Url::create(argv[2]).take()};
-      std::string msg = argc >= 4 ? joinArgs(argc, argv, 3) : std::string();
-      if (!msg.empty()) wp.onOpenSend.push_back({d::WsSendKind::Text, msg});
-      auto ws = d::WebSocketRequest::create(std::move(wp));
-      if (!ws) { std::cerr << "model error: " << ws.error().message << "\n"; return 1; }
-      auto m = d::RequestModel::create(d::RequestId(""), "CLI WebSocket", 0,
-                                       d::RequestConfig{d::Timeout::fromMillis(1800000).take(), true},
-                                       ws.take())
-                   .take();
-      std::cout << "Connecting: " << argv[2] << "\n";
-      return sendDomain(*client, m, 8);
-    }
-    if (cmd == "validate" && argc >= 3) {
-      auto client = CoreApiClient::create();
-      auto st = client->validateJson(d::JsonText::of(joinArgs(argc, argv, 2)));
-      if (st.isOk()) { std::cout << "JSON OK\n"; return 0; }
-      std::cout << "JSON error: " << st.error().message << "\n";
-      return 1;
-    }
-    if (cmd == "import-curl" && argc >= 3) {
-      core::CurlImporter imp;
-      auto r = imp.parse(joinArgs(argc, argv, 2));
-      if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
-      const auto &h = std::get<core::domain::HttpRequest>(r.model->payload());
-      std::cout << "Imported HTTP OK: " << core::domain::toString(h.method()) << " " << h.url().raw()
-                << "\n  headers=" << h.headers().size() << " params=" << h.params().size()
-                << " unknown=" << r.unknown.size() << "\n";
-      return 0;
-    }
-    if (cmd == "import-grpc" && argc >= 3) {
-      core::GrpcImporter imp;
-      auto r = imp.parse(joinArgs(argc, argv, 2));
-      if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
-      const auto &g = std::get<core::domain::GrpcRequest>(r.model->payload());
-      std::cout << "Imported gRPC OK: target=" << g.target() << " (Service/Method picked after import)\n";
-      return 0;
-    }
-    if (cmd == "import-ldap" && argc >= 3) {
-      core::LdapImporter imp;
-      auto r = imp.parse(joinArgs(argc, argv, 2));
-      if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
-      const auto &l = std::get<core::domain::LdapRequest>(r.model->payload());
-      std::cout << "Imported LDAP OK: " << l.url().raw() << (l.startTls() ? " (StartTLS)" : "")
-                << "\n  bindDn=" << l.bindDn() << " baseDn=" << l.baseDn()
-                << " scope=" << core::domain::toString(l.scope())
-                << "\n  filter=" << core::domain::composeLdapFilter(l.filter(), l.group())
-                << "\n  attrs=" << l.attributes().size() << " sizeLimit=" << l.sizeLimit()
-                << " timeLimit=" << l.timeLimit() << " pageSize=" << l.pageSize() << "\n";
-      for (const auto &u : r.unknown) std::cout << "  skipped: " << u << "\n";
-      return 0;
-    }
-    if (cmd == "import-graphql" && argc >= 3) {
-      core::GraphQlImporter imp;
-      auto r = imp.parse(joinArgs(argc, argv, 2));
-      if (!r.ok || !r.model) { std::cerr << "Import error: " << r.error << "\n"; return 1; }
-      const auto &g = std::get<core::domain::GraphQlRequest>(r.model->payload());
-      std::cout << "Imported GraphQL OK: query: " << g.op().query << "\n";
-      return 0;
-    }
+    for (const Command &c : kCommands)
+      if (cmd == c.name && argc >= c.minArgc) return c.run(argc, argv);
   } catch (const std::exception &e) {
     std::cerr << "Error: " << e.what() << "\n";
     return 1;

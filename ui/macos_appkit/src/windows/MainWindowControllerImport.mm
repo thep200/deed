@@ -54,6 +54,11 @@ static core::ImportParseResult GqlRunImport(MainWindowController *self, core::do
                 return;
             }
             [s2 applyImport:*rb.model];
+            if (!rb.unknown.empty()) {
+                NSMutableString *skipped = [NSMutableString string];
+                for (const auto &u : rb.unknown) [skipped appendFormat:@" %s", u.c_str()];
+                [s2 toastWarn:[NSString stringWithFormat:StrFmtToastImportSkipped, skipped]];
+            }
         });
     });
 }
@@ -151,58 +156,20 @@ static core::ImportParseResult GqlRunImport(MainWindowController *self, core::do
     else [self parseUrlQueryIntoQueryTab];
 }
 
-// Decode one query component: '+' -> space, %XX -> byte (matches Core urlutil::urlDecode).
-- (NSString *)urlDecodeComponent:(NSString *)s {
-    NSString *plus = [s stringByReplacingOccurrencesOfString:@"+" withString:@" "];
-    return [plus stringByRemovingPercentEncoding] ?: plus;
-}
-
-// If the URL field has '?...': split the query (decode) -> append to the Query tab, URL keeps raw.
-// Used when the user types a query into the URL then Enter/Send (matches cURL import behavior).
+// If the URL field has '?...': split the query (decode) -> merge into the Query tab (same key overwrites), URL keeps
+// the part before '?'. Used when the user types a query into the URL then Enter/Send (matches cURL import behavior).
 - (void)parseUrlQueryIntoQueryTab {
     NSInteger qi = [_reqTabTitles indexOfObject:StrTabQuery];
     if (qi == NSNotFound || qi >= (NSInteger)_reqBuffers.count) return;   // gRPC: no Query tab
     NSString *u = _urlField.stringValue ?: @"";
-    NSRange qr = [u rangeOfString:@"?"];
-    if (qr.location == NSNotFound) return;                                // no query
-    NSString *raw = [u substringToIndex:qr.location];
-    NSString *query = [u substringFromIndex:qr.location + 1];
-    NSRange hr = [query rangeOfString:@"#"];
-    if (hr.location != NSNotFound) query = [query substringToIndex:hr.location];
+    if ([u rangeOfString:@"?"].location == NSNotFound) return;            // no query
 
-    [self stashActiveReqBuffer];   // make the current Query tab buffer up to date before appending
-
-    // Take the existing entries in the Query tab (JSON array) then append the parsed ones.
-    NSMutableArray *items = [NSMutableArray array];
-    NSData *cur = [(_reqBuffers[qi] ?: @"[]") dataUsingEncoding:NSUTF8StringEncoding];
-    id arr = cur ? [NSJSONSerialization JSONObjectWithData:cur options:0 error:nil] : nil;
-    if ([arr isKindOfClass:[NSArray class]]) [items addObjectsFromArray:arr];
-    for (NSString *seg in [query componentsSeparatedByString:@"&"]) {
-        if (!seg.length) continue;
-        NSRange eq = [seg rangeOfString:@"="];
-        NSString *k = (eq.location == NSNotFound) ? seg : [seg substringToIndex:eq.location];
-        NSString *v = (eq.location == NSNotFound) ? @"" : [seg substringFromIndex:eq.location + 1];
-        NSString *dk = [self urlDecodeComponent:k];
-        NSString *dv = [self urlDecodeComponent:v];
-        // Same key already in the Query tab -> OVERWRITE with the new value (no duplicate row).
-        NSUInteger hit = NSNotFound;
-        for (NSUInteger idx = 0; idx < items.count; idx++) {
-            id it = items[idx];
-            if ([it isKindOfClass:[NSDictionary class]] && [[it objectForKey:@"key"] isEqual:dk]) { hit = idx; break; }
-        }
-        if (hit != NSNotFound) {
-            NSMutableDictionary *md = [items[hit] mutableCopy];
-            md[@"value"] = dv;
-            md[@"enabled"] = @YES;
-            items[hit] = md;
-        } else {
-            [items addObject:@{@"key" : dk, @"value" : dv, @"enabled" : @YES}];
-        }
-    }
-    NSData *out = [NSJSONSerialization dataWithJSONObject:items options:NSJSONWritingPrettyPrinted error:nil];
-    if (out) _reqBuffers[qi] = [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
-
-    _urlField.stringValue = raw; _urlPrevLen = raw.length;       // URL field keeps raw
+    [self stashActiveReqBuffer];   // make the current Query tab buffer up to date before merging
+    auto r = core::serial::splitUrlQueryIntoParams(S(u), S(_reqBuffers[qi] ?: @"{}"));
+    if (!r.isOk()) { [self toastWarn:N(r.error().message)]; return; }
+    if (!r.value().changed) return;
+    _reqBuffers[qi] = N(r.value().paramsText);
+    _urlField.stringValue = N(r.value().url); _urlPrevLen = _urlField.stringValue.length;   // URL field keeps raw
     if (_activeReqTab == qi) _reqText.string = _reqBuffers[qi];   // viewing the Query tab -> refresh
 }
 

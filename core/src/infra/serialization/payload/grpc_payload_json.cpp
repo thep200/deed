@@ -75,7 +75,7 @@ d::Result<Payload> parse(d::TypeTag<d::GrpcRequest>, const json &b) {
   auto mt = d::parseGrpcMethodType(gs(b, "methodType", "unary"));
   p.methodType = mt ? mt.take() : d::GrpcMethodType::Unary;
   p.message = d::JsonText::of(gs(b, "message", "{}"));
-  auto md = serialFrom<d::GrpcMetadata>(b, "metadata", core::serial::jsonToMetadata, "[]");
+  auto md = serialFrom<d::GrpcMetadata>(b, "metadata", core::serial::jsonToMetadata, "{}");
   if (!md) return d::Result<Payload>::fail(md.error());
   p.metadata = md.take();
   auto ps = protoSourceFromJson(b.value("protoSource", json::object()));

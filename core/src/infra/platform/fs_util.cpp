@@ -12,6 +12,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #else
 #include <process.h>
@@ -30,7 +31,11 @@ bool readFile(const std::string& path, std::string& out) {
     return true;
 }
 
-void writeFileAtomic(const std::string& path, const std::string& content) {
+namespace {
+
+constexpr int kKeepMode = -1;
+
+void writeAtomic(const std::string& path, const std::string& content, int forcedMode) {
     fs::path target(path);
     if (target.has_parent_path()) {
         fs::create_directories(target.parent_path());
@@ -50,9 +55,18 @@ void writeFileAtomic(const std::string& path, const std::string& content) {
     auto cleanup = [&] { std::error_code e; fs::remove(tmp, e); };
 
 #ifndef _WIN32
+    // A replaced file keeps its permission bits; a new one gets 0644 under the umask.
+    mode_t mode = 0644;
+    bool exact = forcedMode != kKeepMode;
+    struct stat old {};
+    if (exact) mode = static_cast<mode_t>(forcedMode);
+    else if (::stat(target.c_str(), &old) == 0 && S_ISREG(old.st_mode)) { mode = old.st_mode & 0777; exact = true; }
+    // O_EXCL: the temp is born no wider than `mode`, so its content is never readable by anyone the final file excludes.
+    ::unlink(tmp.c_str());
     // fsync the data before rename, then fsync the parent dir, so a crash can't leave a zero-length/stale file.
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
     if (fd < 0) throw std::runtime_error("cannot open temp file: " + tmp.string());
+    if (exact) (void)::fchmod(fd, mode);   // undo the umask
     const char* p = content.data();
     std::size_t left = content.size();
     while (left > 0) {
@@ -85,6 +99,7 @@ void writeFileAtomic(const std::string& path, const std::string& content) {
         if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }   // make the new dirent durable
     }
 #else
+    (void)forcedMode;
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) throw std::runtime_error("cannot open temp file: " + tmp.string());
@@ -102,6 +117,12 @@ void writeFileAtomic(const std::string& path, const std::string& content) {
     }
 #endif
 }
+
+} // namespace
+
+void writeFileAtomic(const std::string& path, const std::string& content) { writeAtomic(path, content, kKeepMode); }
+
+void writeFilePrivate(const std::string& path, const std::string& content) { writeAtomic(path, content, 0600); }
 
 std::string slugify(const std::string& name) {
     std::string out;

@@ -51,6 +51,8 @@
 // #imports this header sees self conform (e.g. constructing a UiObserver needs <CoreResponseSink>).
 @interface MainWindowController (Tree) <NSOutlineViewDataSource, NSOutlineViewDelegate>
 @end
+@interface MainWindowController (TreeDrag) <NSOutlineViewDataSource>
+@end
 @interface MainWindowController (Editor) <NSTextFieldDelegate, NSTextViewDelegate>
 @end
 @interface MainWindowController (Send) <CoreResponseSink>
@@ -106,6 +108,7 @@
     NSView *_mainPane;     // main screen
     NSView *_configPane;   // config screen (ENV + Setting)
     BOOL _configMode;
+    BOOL _closeConfirmed;   // windowShouldClose: already said YES -> the quit path must not autosave/prompt again
 
     // (1)(2) tree
     OS9BevelButton *_openButton;
@@ -246,6 +249,8 @@
 // (and already-loaded children) of other branches -> avoids re-scanning every open folder.
 - (void)refreshTreeLevel:(NSString *)parentRel;
 - (void)reselectTreeByRel:(NSString *)rel;   // reselect node by relPath after update (no auto-load)
+- (NSMutableArray<NSString *> *)selectedTreeRels;
+- (void)reselectTreeRels:(NSArray<NSString *> *)rels;   // put a saved selection back (no auto-load)
 - (TreeItem *)loadedFolderItemForRel:(NSString *)rel;
 - (BOOL)mergeScanLevel:(const std::string &)rel into:(NSMutableArray<TreeItem *> *)items;
 // Remap relPath prefix in _expandedFolders on folder rename/move to keep expansion state.
@@ -267,7 +272,8 @@
 - (BOOL)outlineView:(NSOutlineView *)ov acceptDrop:(id<NSDraggingInfo>)info item:(id)item childIndex:(NSInteger)idx;
 - (void)cancelInFlightForSwitch;
 - (void)loadRequestAtRel:(NSString *)rel;
-- (void)applyLoadedModel:(const core::domain::RequestModel &)model rel:(NSString *)rel;  // apply loaded model (on main)
+- (void)applyLoadedModel:(const core::domain::RequestModel &)model
+                  drafts:(std::map<std::string, std::string>)drafts rel:(NSString *)rel;  // apply loaded model (on main)
 - (void)showCachedResponseForId:(const std::string &)reqId;
 - (void)populateEditorsFromModel;
 - (NSInteger)tabIndexForKey:(NSString *)key inTitles:(NSArray<NSString *> *)titles;
@@ -275,7 +281,9 @@
 - (BOOL)syncModelFromEditors:(BOOL)silent;
 - (void)closeEditorIfDeleted:(NSArray<TreeItem *> *)deleted;
 - (std::map<std::string, std::string>)collectBodyDrafts;
-- (void)autosaveCurrent;
+- (NSString *)autosaveCurrent;   // nil, or the warning it toasted when the request was NOT persisted
+- (NSString *)autosaveCurrentQuiet:(BOOL)quiet;   // same contract; quiet = no toast for an invalid tab
+- (BOOL)autosaveOrConfirmLeave;   // before discarding the editors: NO = autosave failed and the user stays
 - (NSString *)bodyButtonTitle;
 - (NSInteger)bodyTabIndex;
 - (void)updateBodyButtonLabel;
@@ -300,7 +308,6 @@
 - (void)restoreUrlField;
 - (void)methodChanged:(id)sender;
 - (void)urlCommitted:(id)sender;
-- (NSString *)urlDecodeComponent:(NSString *)s;
 - (void)parseUrlQueryIntoQueryTab;
 - (void)updateTitle;
 - (void)saveRequest:(id)sender;
@@ -343,6 +350,9 @@
 - (void)refreshEnvButton;
 - (void)settingClicked:(id)sender;
 - (void)enterConfig:(NSInteger)kind;
+- (BOOL)commitConfigScreen;   // write the open Settings/Environments screen in place; NO = not written
+- (BOOL)commitConfigOrConfirm;   // that, plus pending environment edits; a failure asks. NO = the user stays
+- (void)leaveConfigScreen;       // back to the main screen, nothing written
 - (void)exitConfig:(id)sender;
 - (void)protoModeChanged:(id)sender;
 - (void)showSavedGrpcMethodLabel;
@@ -369,9 +379,11 @@
 - (void)createRequest:(core::RequestType)t name:(NSString *)name;
 - (void)newFolder:(id)s;
 - (void)renameSel:(id)s;
+- (NSString *)liveRelOfItem:(TreeItem *)t;   // the row's path, or the open request's when an autosave just renamed it
 - (void)dupSel:(id)s;
 - (void)deleteSel:(id)s;
 - (void)closeWindow:(id)sender;
+- (BOOL)confirmLosingChanges:(NSString *)message title:(NSString *)title buttons:(NSArray<NSString *> *)buttons;
 - (BOOL)windowShouldClose:(NSWindow *)sender;
 - (void)windowDidResize:(NSNotification *)note;
 - (void)applyPixelCorners;   // SQUARE_CORNERS=2: (re)apply the 9-slice pixel-corner mask

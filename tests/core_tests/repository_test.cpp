@@ -1,5 +1,4 @@
 // ICollectionRepository speaks DOMAIN objects end to end — never JSON.
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -8,6 +7,7 @@
 #include "core/domain/request/request_model.hpp"
 #include "infra/persistence/collection_repository.hpp"
 #include "core/infra/persistence/stores.hpp"
+#include "test_fs.hpp"
 
 namespace fs = std::filesystem;
 using namespace core::domain;
@@ -21,10 +21,7 @@ static int rp_pass = 0, rp_fail = 0;
 
 int run_repository_tests() {
   std::printf("[collection_repository]\n");
-  auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-  auto base = fs::temp_directory_path() / ("deed_repo_test_" + std::to_string(stamp));
-  fs::remove_all(base);
-  fs::create_directories(base);
+  auto base = testfs::makeTempDir("repo_test");
 
   auto store = std::make_shared<core::CollectionStore>(base.string());
   std::string rel = store->createRequest("", core::RequestType::Http, "Get Thing");

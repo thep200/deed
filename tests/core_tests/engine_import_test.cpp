@@ -1,4 +1,3 @@
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -8,6 +7,7 @@
 #include "core/infra/import/importer.hpp"
 #include "core/infra/persistence/stores.hpp"
 #include "core/infra/serialization/field_json.hpp"
+#include "test_fs.hpp"
 
 namespace fs = std::filesystem;
 using namespace core;
@@ -27,14 +27,6 @@ static int g_fail = 0;
         if (_va == _vb) { ++g_pass; }                                      \
         else { ++g_fail; std::printf("  FAIL: %s  (%s:%d)\n", msg, __FILE__, __LINE__); } \
     } while (0)
-
-static std::string makeTempRoot() {
-    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    auto base = fs::temp_directory_path() / ("apiclient_test_" + std::to_string(stamp));
-    fs::remove_all(base);
-    fs::create_directories(base);
-    return base.string();
-}
 
 namespace { // internal linkage: persistence_store_test.cpp carries its own ts copy
 namespace ts {
@@ -257,6 +249,16 @@ static void test_audit_fixes() {
         CHECK(dd.ok && impv::httpOf(dd).url().raw().find("x.test") != std::string::npos,
               "M14: empty --data= keeps the URL");
     }
+    // a timeout curl could not have parsed is reported as skipped, not silently replaced by the default.
+    {
+        auto good = curl.parse("curl --max-time 2.5 http://x.test");
+        CHECK(good.ok && good.unknown.empty() && good.model->config().timeout.millis() == 2500,
+              "valid --max-time sets the timeout and skips nothing");
+        auto bad = curl.parse("curl -m soon http://x.test");
+        CHECK(bad.ok && bad.unknown == std::vector<std::string>{"-m soon"} &&
+                  impv::httpOf(bad).url().raw() == "http://x.test",
+              "unparseable -m is listed as skipped and the import still succeeds");
+    }
 
     // Per-request config: grpc import carries TLS intent into RequestConfig.tls.
     {
@@ -268,12 +270,70 @@ static void test_audit_fixes() {
     }
 }
 
+// curl reads "-sSL" as -s -S -L; a value-taking flag ends the cluster and takes the token's rest, else the next token.
+static void test_curl_flag_clusters() {
+    std::printf("[curl_flag_clusters]\n");
+    CurlImporter curl;
+    using Skipped = std::vector<std::string>;
+    auto methodOf = [](const core::ImportParseResult& r) { return core::domain::toString(impv::httpOf(r).method()); };
+    auto urlOf = [](const core::ImportParseResult& r) { return impv::httpOf(r).url().raw(); };
+
+    for (const char* cmd : {"curl -sSL http://x.test/a", "curl -fsSL http://x.test/a", "curl -s -S -L -f http://x.test/a"}) {
+        auto r = curl.parse(cmd);
+        CHECK(r.ok && r.unknown.empty() && urlOf(r) == "http://x.test/a", "flags accepted alone are accepted silently in a cluster");
+    }
+
+    auto kL = curl.parse("curl -kL https://x.test/a");
+    CHECK(kL.ok && kL.unknown.empty() && kL.model->config().tlsEnabledDefault == false, "-kL still applies -k");
+    auto sI = curl.parse("curl -sI http://x.test/a");
+    CHECK(sI.ok && sI.unknown.empty() && methodOf(sI) == "HEAD", "-sI still applies -I");
+
+    auto attached = curl.parse("curl -sXPOST http://x.test/a");
+    CHECK(attached.ok && attached.unknown.empty() && methodOf(attached) == "POST" && urlOf(attached) == "http://x.test/a",
+          "-sXPOST: the rest of the token is the value of -X");
+    auto single = curl.parse("curl -XPUT -d'{\"a\":1}' http://x.test/a");
+    CHECK(single.ok && single.unknown.empty() && methodOf(single) == "PUT" &&
+              impv::bodyView(impv::httpOf(single).body()).content == "{\"a\":1}",
+          "-XPUT and -d<data>: a lone flag takes an attached value too");
+
+    auto next = curl.parse("curl -sH 'X-Trace: 1' -ku user:pass http://x.test/a");
+    const auto& nh = impv::httpOf(next);
+    CHECK(next.ok && next.unknown.empty() && urlOf(next) == "http://x.test/a", "-sH <value>: nothing skipped, URL kept");
+    CHECK(nh.headers().size() == 1 && nh.headers().items()[0].name() == "X-Trace" && nh.headers().items()[0].value() == "1",
+          "-sH <value>: the next token is the header");
+    CHECK(impv::authView(nh.auth()).basicUser == "user" && next.model->config().tlsEnabledDefault == false,
+          "-ku <value>: -k applied and the next token is the credentials");
+
+    auto lo = curl.parse("curl -sLo out.bin http://x.test/a");
+    CHECK(lo.ok && lo.unknown.empty() && urlOf(lo) == "http://x.test/a", "-sLo <file>: the file name is not taken for the URL");
+
+    auto oneUnknown = curl.parse("curl -sZkL https://x.test/a");
+    CHECK(oneUnknown.ok && oneUnknown.unknown == Skipped{"-Z"} && urlOf(oneUnknown) == "https://x.test/a" &&
+              oneUnknown.model->config().tlsEnabledDefault == false,
+          "-sZkL: only -Z is reported, the flags around it still apply");
+    auto alone = curl.parse("curl -Z https://x.test/a");
+    CHECK(alone.ok && alone.unknown == Skipped{"-Z"}, "-Z alone is reported the same way");
+
+    // -w and -x take a value in curl: skipped with it, so it is neither read as more flags nor as the URL.
+    auto skippedValue = curl.parse("curl -sw '%{http_code}' -x127.0.0.1:8080 http://x.test/a");
+    CHECK(skippedValue.ok && skippedValue.unknown == (Skipped{"-w %{http_code}", "-x 127.0.0.1:8080"}) &&
+              urlOf(skippedValue) == "http://x.test/a",
+          "unsupported value flags are skipped together with their value");
+
+    auto badTimeout = curl.parse("curl -sm soon http://x.test/a");
+    CHECK(badTimeout.ok && badTimeout.unknown == Skipped{"-m soon"} && urlOf(badTimeout) == "http://x.test/a",
+          "-sm <bad>: reported like a lone -m");
+    auto longFlag = curl.parse("curl --silent --bogus http://x.test/a");
+    CHECK(longFlag.ok && longFlag.unknown == Skipped{"--bogus"}, "long flags are not split into letters");
+}
+
 int run_engine_import_tests() {
-    std::string root = makeTempRoot();
+    std::string root = testfs::makeTempRoot("engine_import");
 
     test_engine(root);
     test_importers();
     test_audit_fixes();
+    test_curl_flag_clusters();
 
     fs::remove_all(root);
     std::printf("  engine_import: %d passed, %d failed\n", g_pass, g_fail);

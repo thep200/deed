@@ -14,6 +14,7 @@
 
 #include "infra/transport/shared/socket_abort.hpp" // connect phase: no callback runs, shutdown() the fd
 #include "infra/transport/ws/ws_internal.hpp"
+#include "infra/transport/ws/ws_session_control.hpp"
 
 namespace core {
 namespace d = core::domain;
@@ -271,14 +272,10 @@ d::Status WsSenderAdapter::executeTyped(const d::RequestModel &resolved,
   if (resolved.config().timeout.millis() > 0)
     cfg.idleTimeoutMs = static_cast<int>(resolved.config().timeout.millis());
 
-  const std::string sid = "ws-" + std::to_string(nextId_++);
+  const std::string sid = "ws-" + std::to_string(nextId_.fetch_add(1, std::memory_order_relaxed));
 
   auto session = wsMakeSession(cfg);
-  auto channel = wsMakeChannel(session);
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    channel_ = channel;
-  }
+  sink.bindSession(std::make_shared<WsSessionControl>(wsMakeChannel(session)));
   // Cancel from any thread -> a close request both the pump AND a stuck handshake honor; fires
   // immediately when the caller is already cancelled.
   cancel.onCancel([session] { wsRequestClose(session, 1000, "cancelled"); });
@@ -291,25 +288,6 @@ d::Status WsSenderAdapter::executeTyped(const d::RequestModel &resolved,
   } catch (const std::exception &e) {
     sink.emit(d::ResponseEvent(d::EvFailed{{d::ErrorKind::Internal, e.what(), {}}}));
   }
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    channel_.reset();
-  }
-  return d::ok();
-}
-
-d::Status WsSenderAdapter::push(d::WsMessage m) {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (!channel_) return d::Status::fail({d::ErrorCode::Unsupported, "no open ws session"});
-  bool ok = (m.kind == d::WsSendKind::Binary)
-                ? channel_->sendBinary(std::vector<std::uint8_t>(m.payload.begin(), m.payload.end()))
-                : channel_->sendText(m.payload);
-  return ok ? d::ok() : d::Status::fail({d::ErrorCode::Internal, "ws send queue full"});
-}
-
-d::Status WsSenderAdapter::close(int code, std::string reason) {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (channel_) channel_->close(code, reason);
   return d::ok();
 }
 

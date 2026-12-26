@@ -1,11 +1,11 @@
 // Round-trips go through the repository PORT interfaces, not the stores directly.
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
 
 #include "core/app/persistence_repositories.hpp"
+#include "test_fs.hpp"
 
 namespace fs = std::filesystem;
 using namespace core::app;
@@ -17,12 +17,8 @@ static int pr_pass = 0, pr_fail = 0;
     else { ++pr_fail; std::printf("  FAIL: %s  (%s:%d)\n", msg, __FILE__, __LINE__); }             \
   } while (0)
 
-int run_persistence_repo_tests() {
-  std::printf("[persistence_repos]\n");
-  auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-  auto root = fs::temp_directory_path() / ("deed_prepo_" + std::to_string(stamp));
-  fs::create_directories(root);
-
+// Every store dies with this call: ~SessionStore can still write under root, so cleanup has to come after.
+static void roundTripRepos(const fs::path &root) {
   // Environments
   core::EnvironmentStore envStore(root.string());
   EnvironmentRepository envs(envStore);
@@ -52,6 +48,8 @@ int run_persistence_repo_tests() {
   sess.setActiveEnv("prod");
   PR_CHECK(sess.loadLastOpened() == "folder/req.json", "session repo lastOpened round-trip");
   PR_CHECK(sess.getActiveEnv() == "prod", "session repo activeEnv round-trip");
+  sess.flush();
+  PR_CHECK(sess.load().lastOpenedFile == "folder/req.json", "session repo flush writes to disk at once");
   sess.setActiveEnv(core::kGlobalEnvName);
   PR_CHECK(sess.getActiveEnv() == "prod", "setActiveEnv(Global) ignored (reserved)");
 
@@ -80,7 +78,12 @@ int run_persistence_repo_tests() {
   PR_CHECK(!folder.empty(), "collection store createFolder");
   collStore.remove(rel);
   PR_CHECK(collStore.findRelPathById(cm.id().get()).empty(), "collection store remove");
+}
 
+int run_persistence_repo_tests() {
+  std::printf("[persistence_repos]\n");
+  auto root = testfs::makeTempDir("prepo");
+  roundTripRepos(root);
   fs::remove_all(root);
   std::printf("  persistence_repos: %d passed, %d failed\n", pr_pass, pr_fail);
   return pr_fail;

@@ -13,21 +13,26 @@ namespace core {
 
 class ThreadPool {
 public:
+    // Starts one worker thread; replaceable so a test can make thread creation fail.
+    using Spawn = std::function<std::thread(std::function<void()>)>;
+
     // maxQueue bounds the backlog (0 = unbounded); submit() refuses past it. Only short unary sends
     // run here — streams get dedicated threads (StreamPool).
-    explicit ThreadPool(unsigned n = 0, std::size_t maxQueue = 1024) : maxQueue_(maxQueue) {
+    explicit ThreadPool(unsigned n = 0, std::size_t maxQueue = 1024, const Spawn& spawn = {})
+        : maxQueue_(maxQueue) {
         if (n == 0) n = std::max(2u, std::thread::hardware_concurrency());
-        for (unsigned i = 0; i < n; ++i)
-            workers_.emplace_back([this] { workerLoop(); });
-    }
-    ~ThreadPool() {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            stop_ = true;
+        try {
+            workers_.reserve(n);
+            for (unsigned i = 0; i < n; ++i) {
+                auto loop = [this] { workerLoop(); };
+                workers_.push_back(spawn ? spawn(loop) : std::thread(loop));
+            }
+        } catch (...) {
+            stopAndJoin();   // no destructor runs for a half-built pool: a joinable member would terminate()
+            throw;
         }
-        cv_.notify_all();
-        for (auto& t : workers_) if (t.joinable()) t.join();
     }
+    ~ThreadPool() { stopAndJoin(); }
 
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
@@ -45,6 +50,15 @@ public:
     }
 
 private:
+    void stopAndJoin() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) if (t.joinable()) t.join();
+    }
+
     void workerLoop() {
         for (;;) {
             std::function<void()> task;

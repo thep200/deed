@@ -170,7 +170,13 @@ bool curlFlagTakesValue(const std::string& flag) {
 bool isIgnoredCurlFlag(const std::string& flag) {
     return flag == "-s" || flag == "--silent" || flag == "-i" || flag == "--include" ||
            flag == "-v" || flag == "--verbose" || flag == "-#" || flag == "--progress-bar" ||
+           flag == "-S" || flag == "--show-error" || flag == "-f" || flag == "--fail" ||
            flag == "-o" || flag == "--output" || flag == "-O" || flag == "--remote-name";
+}
+
+// curl short options that take a value but have no place in the request model; skipped together with that value.
+bool isSkippedValueShortFlag(char c) {
+    return std::string("cCDEKPQrtTUwxyYz").find(c) != std::string::npos;
 }
 
 // Each handler returns true if it recognized `flag`.
@@ -229,15 +235,40 @@ bool curlOptionFlag(const std::string& flag, const std::string& value, CurlParse
     else if (flag == "-k" || flag == "--insecure") { h.verifyTls = false; h.verifyTlsSet = true; }
     else if (flag == "--url") h.url = value;
     else if (flag == "-m" || flag == "--max-time" || flag == "--connect-timeout") {
-        try { h.timeoutMs = (int)(std::stod(value) * 1000); h.timeoutMsSet = true; } catch (...) {}
+        try { h.timeoutMs = (int)(std::stod(value) * 1000); h.timeoutMsSet = true; }
+        catch (...) { st.acc.unknown.push_back(flag + " " + value); }
     } else if (isIgnoredCurlFlag(flag)) {
         // no effect on the request model
     } else return false;
     return true;
 }
 
+// One flag in its standalone form; false = no handler knows it.
+bool applyCurlFlag(const std::string& flag, const std::string& value, CurlParseState& st) {
+    return curlAuthMethodFlag(flag, value, st) || curlHeaderFlag(flag, value, st) ||
+           curlDataFlag(flag, value, st) || curlOptionFlag(flag, value, st);
+}
+
+// Like curl ("-sSL", "-XPOST", "-sH <value>"): a value flag ends the cluster and takes the token's rest, else the next token.
+void applyCurlShortFlags(const std::vector<std::string>& tokens, size_t& i, CurlParseState& st) {
+    const std::string& tk = tokens[i];
+    for (size_t k = 1; k < tk.size(); ++k) {
+        const std::string flag{'-', tk[k]};
+        const bool skipped = isSkippedValueShortFlag(tk[k]);
+        if (skipped || curlFlagTakesValue(flag)) {
+            const std::string value = k + 1 < tk.size() ? tk.substr(k + 1)
+                                      : i + 1 < tokens.size() ? tokens[++i] : "";
+            if (skipped) st.acc.unknown.push_back(value.empty() ? flag : flag + " " + value);
+            else applyCurlFlag(flag, value, st);
+            return;
+        }
+        if (!applyCurlFlag(flag, "", st)) st.acc.unknown.push_back(flag);
+    }
+}
+
 void applyCurlToken(const std::vector<std::string>& tokens, size_t& i, CurlParseState& st) {
     const std::string& tk = tokens[i];
+    if (tk.size() >= 2 && tk[0] == '-' && tk[1] != '-') { applyCurlShortFlags(tokens, i, st); return; }
     std::string flag = tk;
     std::string value;
     bool hasInline = false; // track presence, not emptiness (`--data=` -> empty value, not the next token)
@@ -248,10 +279,7 @@ void applyCurlToken(const std::vector<std::string>& tokens, size_t& i, CurlParse
     if (!hasInline && curlFlagTakesValue(flag))
         value = (i + 1 < tokens.size()) ? tokens[++i] : "";
 
-    if (curlAuthMethodFlag(flag, value, st)) return;
-    if (curlHeaderFlag(flag, value, st)) return;
-    if (curlDataFlag(flag, value, st)) return;
-    if (curlOptionFlag(flag, value, st)) return;
+    if (applyCurlFlag(flag, value, st)) return;
 
     if (!tk.empty() && tk[0] == '-') st.acc.unknown.push_back(tk);
     else if (st.h.url.empty()) st.h.url = tk;                      // first bare token = URL

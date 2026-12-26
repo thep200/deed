@@ -10,6 +10,7 @@
 #include "core/infra/import/importer.hpp"
 #include "core/infra/persistence/request_naming.hpp"
 #include "core/infra/serialization/field_json.hpp"
+#include "infra/import/import_service.hpp"
 #include "infra/transport/ldap/native_ldap_sender.hpp"
 
 using namespace core;
@@ -235,6 +236,46 @@ int run_ldap_tests() {
       check(l.url().raw() == "ldap://dir:389", "url import: default port 389");
       check(l.filter() == "(uid=bob)", "url import: percent-decoded filter");
     }
+  }
+
+  // --- import: a -H the VO rejects is a parse failure with a message, via the importer and the service ---
+  {
+    LdapImporter imp;
+    infra::ImportService svc;
+    const struct { const char *cmd, *scheme; } bad[] = {
+        {"ldapsearch -x -H ldapi:///var/run/slapd -b dc=x '(uid=bob)'", "'ldapi'"},
+        {"ldapsearch -H http://h -b dc=x", "'http'"}};
+    for (const auto &b : bad) {
+      auto r = imp.parse(b.cmd);
+      check(!r.ok && !r.model.has_value(), "import: non-ldap -H scheme fails");
+      check(has(r.error, b.scheme) && has(r.error, "not allowed"), "import: failure names the scheme");
+      auto kind = svc.detect(b.cmd);
+      check(kind && *kind == d::ImportKind::Ldap, "import service: bad -H still detected as ldapsearch");
+      auto sr = svc.import(b.cmd, d::ImportKind::Ldap);
+      check(!sr.isOk() && sr.error().code == d::ErrorCode::Parse && has(sr.error().message, b.scheme),
+            "import service: non-ldap -H scheme -> Parse error");
+    }
+
+    const std::string tls = "ldapsearch -x -ZZ -H LDAPS://h:636 -b dc=x '(uid=bob)'";
+    auto r1 = imp.parse(tls);
+    check(r1.ok && r1.model.has_value(), "import: LDAPS:// + -ZZ parses");
+    if (r1.ok && r1.model) {
+      const auto &l = std::get<d::LdapRequest>(r1.model->payload());
+      check(l.url().raw() == "LDAPS://h:636", "import: -H scheme kept as typed");
+      check(!l.startTls(), "import: -ZZ dropped on ldaps");
+    }
+    auto s1 = svc.import(tls, d::ImportKind::Ldap);
+    check(s1.isOk() && s1.value().model.type() == RequestType::Ldap, "import service: LDAPS:// + -ZZ imports");
+    auto r2 = imp.parse("ldapsearch -ZZ -H ' ldaps://h:636' -b dc=x");
+    check(r2.ok && r2.model && !std::get<d::LdapRequest>(r2.model->payload()).startTls(),
+          "import: padded ldaps -H + -ZZ parses, startTls off");
+
+    const std::string plain = "ldapsearch -x -H ldap://h:389 -b dc=x '(uid=bob)'";
+    auto r3 = imp.parse(plain);
+    check(r3.ok && r3.model && std::get<d::LdapRequest>(r3.model->payload()).url().raw() == "ldap://h:389",
+          "import: plain ldap:// parses");
+    auto s3 = svc.import(plain, d::ImportKind::Ldap);
+    check(s3.isOk() && s3.value().model.type() == RequestType::Ldap, "import service: plain ldap:// imports");
   }
 
   // --- cancel releases a HUNG connect (the Cancel-priority guarantee, mirror of the HTTP test) ---

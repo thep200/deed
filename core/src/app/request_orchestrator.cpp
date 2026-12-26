@@ -46,8 +46,8 @@ std::shared_ptr<SendRequestSaga> RequestOrchestrator::find(const d::RequestExecu
 }
 
 d::Result<d::RequestExecutionId>
-RequestOrchestrator::send(const d::RequestModel &request,
-                          std::shared_ptr<d::IRequestObserver> observer) {
+RequestOrchestrator::send(const d::RequestModel &request, std::shared_ptr<d::IRequestObserver> observer,
+                          std::optional<d::ApiError> rejected) {
   if (!observer)
     return d::Result<d::RequestExecutionId>::fail({d::ErrorCode::Validation, "observer required"});
 
@@ -55,10 +55,20 @@ RequestOrchestrator::send(const d::RequestModel &request,
   std::shared_ptr<SendRequestSaga> saga;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (closed_)
+      return d::Result<d::RequestExecutionId>::fail({d::ErrorCode::Cancelled, "shutting down"});
     exec = d::RequestExecutionId("exec_" + std::to_string(++counter_));
-    saga = std::make_shared<SendRequestSaga>(exec, request, deps_);
+    saga = std::make_shared<SendRequestSaga>(exec, request, deps_, std::move(rejected));
     sagas_[exec] = saga;
+    ++handoffs_;
   }
+  struct HandoffDone { // notify under the lock: shutdown() may let the orchestrator go once the count is 0
+    RequestOrchestrator &o;
+    ~HandoffDone() {
+      std::lock_guard<std::mutex> lk(o.mu_);
+      if (--o.handoffs_ == 0) o.handoffDone_.notify_all();
+    }
+  } done{*this};
 
   Executor exe = isLongLivedSend(request) ? streamExecutor_ : unaryExecutor_;
   exe([this, saga, observer, exec]() {
@@ -83,6 +93,17 @@ d::Status RequestOrchestrator::cancelAll() {
   }
   for (auto &s : live) if (s) s->cancel();
   return d::ok();
+}
+
+void RequestOrchestrator::shutdown() {
+  { // closed before the snapshot: a send that still got in is registered, so cancelAll() below sees it
+    std::lock_guard<std::mutex> lk(mu_);
+    closed_ = true;
+  }
+  cancelAll();
+  // A send past the closed_ check may not have reached its executor yet, and the executors die right after us.
+  std::unique_lock<std::mutex> lk(mu_);
+  handoffDone_.wait(lk, [this] { return handoffs_ == 0; });
 }
 
 d::Status RequestOrchestrator::sendStreamMessage(d::RequestExecutionId exec, d::WsMessage msg) {

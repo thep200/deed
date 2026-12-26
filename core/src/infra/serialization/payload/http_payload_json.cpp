@@ -1,27 +1,25 @@
 #include "infra/serialization/payload/payload_json.hpp"
 
 #include "core/infra/serialization/field_json.hpp"
+#include "infra/serialization/field_json_common.hpp"
 
 namespace core::infra::payload {
 
 namespace {
 
 json pathVarsToJson(const d::PathVariableList &list) {
-  json a = json::array();
-  for (const auto &p : list.items())
-    a.push_back({{"key", p.key()}, {"value", p.value()}, {"enabled", p.enabled() ? 1 : 0}});
-  return a;
+  std::vector<core::serial::KvItem> kv;
+  for (const auto &p : list.items()) kv.push_back({p.key(), p.value(), p.enabled()});
+  return core::serial::kvObject(kv);
 }
 
-d::Result<d::PathVariableList> pathVarsFromJson(const json &arr) {
+d::Result<d::PathVariableList> pathVarsFromJson(const json &j) {
   std::vector<d::PathVariable> out;
-  if (arr.is_array())
-    for (const auto &e : arr) {
-      if (!e.is_object()) continue;
-      auto r = d::PathVariable::create(gs(e, "key"), gs(e, "value"), gb(e, "enabled", true));
-      if (!r) return d::Result<d::PathVariableList>::fail(r.error());
-      out.push_back(r.take());
-    }
+  for (auto &kv : core::serial::kvItemsFrom(j, "pathVariables")) {
+    auto r = d::PathVariable::create(std::move(kv.key), std::move(kv.value), kv.enabled);
+    if (!r) return d::Result<d::PathVariableList>::fail(r.error());
+    out.push_back(r.take());
+  }
   return d::Result<d::PathVariableList>::ok(d::PathVariableList(std::move(out)));
 }
 
@@ -40,13 +38,13 @@ json toJson(const d::HttpRequest &h) {
 d::Result<Payload> parse(d::TypeTag<d::HttpRequest>, const json &b) {
   auto mr = d::parseHttpMethod(gs(b, "method", "GET"));
   d::HttpRequest::Parts p{mr ? mr.take() : d::HttpMethod::Get, d::Url::create(gs(b, "url")).take()};
-  auto pv = pathVarsFromJson(b.value("pathVariables", json::array()));
+  auto pv = pathVarsFromJson(b.value("pathVariables", json::object()));
   if (!pv) return d::Result<Payload>::fail(pv.error());
   p.pathVariables = pv.take();
-  auto pa = serialFrom<d::QueryParamList>(b, "params", core::serial::jsonToParams, "[]");
+  auto pa = serialFrom<d::QueryParamList>(b, "params", core::serial::jsonToParams, "{}");
   if (!pa) return d::Result<Payload>::fail(pa.error());
   p.params = pa.take();
-  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "[]");
+  auto h = serialFrom<d::HeaderList>(b, "headers", core::serial::jsonToHeaders, "{}");
   if (!h) return d::Result<Payload>::fail(h.error());
   p.headers = h.take();
   auto bd = serialFrom<d::Body>(b, "body", core::serial::jsonToBody, "{\"mode\":\"none\"}");

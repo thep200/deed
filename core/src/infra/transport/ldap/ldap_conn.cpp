@@ -49,67 +49,77 @@ Target parseTarget(const std::string &raw) {
 
 namespace {
 
-// Non-blocking connect with 100ms cancel/deadline ticks. Returns fd (registered in `ab`) or -1.
-int connectHost(const Target &t, CancelToken &tok, Clock::time_point deadline, FdAbort &ab,
-                d::ErrorKind &kind, std::string &msg) {
+// Stream socket for one address: SIGPIPE-proof, non-blocking, registered in `ab`. -1 -> errno says why.
+int openSocket(const addrinfo *ai, FdAbort &ab) {
+  int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+  if (fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+  int one = 1; // macOS: a write() after the cancel shutdown() must return EPIPE, NOT kill the process
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  ab.add(fd);
+  return fd;
+}
+
+enum class Dial { Up, Dead, Cancelled, TimedOut };
+
+// Connects, waiting in 100ms cancel/deadline ticks. Dead: lastErr gets the cause when one is known.
+Dial dial(int fd, const addrinfo *ai, const Ctx &ctx, int &lastErr) {
+  bool up = ::connect(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0;
+  bool dead = !up && errno != EINPROGRESS;
+  while (!up && !dead) {
+    if (ctx.tok.cancelled()) return Dial::Cancelled;
+    if (Clock::now() >= ctx.deadline) return Dial::TimedOut;
+    pollfd p{fd, POLLOUT, 0};
+    int pr = ::poll(&p, 1, 100);
+    if (pr < 0 && errno != EINTR) { lastErr = errno; dead = true; break; }
+    if (pr > 0) {
+      int soerr = 0;
+      socklen_t sl = sizeof(soerr);
+      getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+      if (soerr == 0) up = true;
+      else { lastErr = soerr; dead = true; }
+    }
+  }
+  return up ? Dial::Up : Dial::Dead;
+}
+
+// Tries each resolved address in turn. Returns a blocking fd (registered in ctx.ab) or -1.
+int connectHost(const Target &t, const Ctx &ctx, Failure &fail) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   addrinfo *res = nullptr;
   // getaddrinfo blocks uncancellably — DNS is resolver-bounded, same exposure the OS gives curl.
   if (int gai = getaddrinfo(t.host.c_str(), t.port.c_str(), &hints, &res); gai != 0) {
-    kind = d::ErrorKind::Network;
-    msg = "resolve " + t.host + ": " + gai_strerror(gai);
+    fail.kind = d::ErrorKind::Network;
+    fail.msg = "resolve " + t.host + ": " + gai_strerror(gai);
     return -1;
   }
   int lastErr = 0;
   for (addrinfo *ai = res; ai; ai = ai->ai_next) {
-    int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    int fd = openSocket(ai, ctx.ab);
     if (fd < 0) { lastErr = errno; continue; }
-#ifdef SO_NOSIGPIPE
-    int one = 1; // macOS: a write() after the cancel shutdown() must return EPIPE, NOT kill the process
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    ab.add(fd);
-    bool up = ::connect(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0;
-    bool dead = !up && errno != EINPROGRESS;
-    while (!up && !dead) {
-      if (tok.cancelled()) {
-        ab.del(fd); ::close(fd); freeaddrinfo(res);
-        kind = d::ErrorKind::Cancelled; msg = "Cancelled";
-        return -1;
-      }
-      if (Clock::now() >= deadline) {
-        ab.del(fd); ::close(fd); freeaddrinfo(res);
-        kind = d::ErrorKind::Timeout; msg = "connect " + t.host + ":" + t.port + " timed out";
-        return -1;
-      }
-      pollfd p{fd, POLLOUT, 0};
-      int pr = ::poll(&p, 1, 100);
-      if (pr < 0 && errno != EINTR) { lastErr = errno; dead = true; break; }
-      if (pr > 0) {
-        int soerr = 0;
-        socklen_t sl = sizeof(soerr);
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-        if (soerr == 0) up = true;
-        else { lastErr = soerr; dead = true; }
-      }
+    Dial how = dial(fd, ai, ctx, lastErr);
+    // cancel raced the last poll tick (shutdown can read as "connected")
+    if (how == Dial::Up && ctx.tok.cancelled()) how = Dial::Cancelled;
+    if (how == Dial::Up) {
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK); // libldap wants a blocking fd
+      freeaddrinfo(res);
+      return fd;
     }
-    if (!up) { ab.del(fd); ::close(fd); continue; }
-    if (tok.cancelled()) { // cancel raced the last poll tick (shutdown can read as "connected")
-      ab.del(fd); ::close(fd); freeaddrinfo(res);
-      kind = d::ErrorKind::Cancelled; msg = "Cancelled";
-      return -1;
-    }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK); // libldap wants a blocking fd
+    ctx.ab.del(fd); ::close(fd);
+    if (how == Dial::Dead) continue;
     freeaddrinfo(res);
-    return fd;
+    if (how == Dial::Cancelled) { fail.kind = d::ErrorKind::Cancelled; fail.msg = "Cancelled"; }
+    else { fail.kind = d::ErrorKind::Timeout; fail.msg = "connect " + t.host + ":" + t.port + " timed out"; }
+    return -1;
   }
   freeaddrinfo(res);
-  kind = d::ErrorKind::Network;
-  msg = "connect " + t.host + ":" + t.port + ": " +
-        (lastErr ? std::strerror(lastErr) : "no usable address");
+  fail.kind = d::ErrorKind::Network;
+  fail.msg = "connect " + t.host + ":" + t.port + ": " +
+             (lastErr ? std::strerror(lastErr) : "no usable address");
   return -1;
 }
 
@@ -122,27 +132,25 @@ void applyTlsOptions(LDAP *ld, bool verifyTls) {
 }
 
 // Shared failure path for both handshakes (implicit ldaps + StartTLS).
-bool tlsFail(LDAP *ld, int rc, const char *what, CancelToken &tok, d::ErrorKind &kind,
-             std::string &msg) {
-  if (tok.cancelled()) { kind = d::ErrorKind::Cancelled; msg = "Cancelled"; return false; }
+bool tlsFail(LDAP *ld, int rc, const char *what, const Ctx &ctx, Failure &fail) {
+  if (ctx.tok.cancelled()) { fail.kind = d::ErrorKind::Cancelled; fail.msg = "Cancelled"; return false; }
   char *dm = nullptr;
   ldap_get_option(ld, LDAP_OPT_DIAGNOSTIC_MESSAGE, &dm);
-  kind = d::ErrorKind::Tls;
-  msg = std::string(what) + ": " + ldap_err2string(rc) + (dm && *dm ? std::string(": ") + dm : "");
+  fail.kind = d::ErrorKind::Tls;
+  fail.msg = std::string(what) + ": " + ldap_err2string(rc) + (dm && *dm ? std::string(": ") + dm : "");
   if (dm) ldap_memfree(dm);
   return false;
 }
 
 } // namespace
 
-// connect + ldap_init_fd + options + TLS (implicit on ldaps, StartTLS on ldap). false -> kind/msg set.
-bool openConn(const Target &t, Clock::time_point deadline, bool verifyTls, bool startTls,
-              CancelToken &tok, FdAbort &ab, Conn &out, d::ErrorKind &kind, std::string &msg) {
-  out.fd = connectHost(t, tok, deadline, ab, kind, msg);
+// connect + ldap_init_fd + options + TLS (implicit on ldaps, StartTLS on ldap). false -> fail set.
+bool openConn(const Target &t, bool verifyTls, bool startTls, const Ctx &ctx, Conn &out, Failure &fail) {
+  out.fd = connectHost(t, ctx, fail);
   if (out.fd < 0) return false;
-  out.ab = &ab;
+  out.ab = &ctx.ab;
   if (ldap_init_fd(out.fd, LDAP_PROTO_TCP, t.uri.c_str(), &out.ld) != LDAP_SUCCESS || !out.ld) {
-    kind = d::ErrorKind::Internal; msg = "ldap_init_fd failed";
+    fail.kind = d::ErrorKind::Internal; fail.msg = "ldap_init_fd failed";
     return false;
   }
   int v3 = LDAP_VERSION3;
@@ -152,28 +160,27 @@ bool openConn(const Target &t, Clock::time_point deadline, bool verifyTls, bool 
   if (t.tls) {
     applyTlsOptions(out.ld, verifyTls);
     int rc = ldap_install_tls(out.ld);
-    if (rc != LDAP_SUCCESS) return tlsFail(out.ld, rc, "tls", tok, kind, msg);
+    if (rc != LDAP_SUCCESS) return tlsFail(out.ld, rc, "tls", ctx, fail);
   } else if (startTls) {
     // RFC 4513 upgrade on the plain port. Always REQUIRED (never best-effort): silently continuing in
     // cleartext after a failed upgrade would send the bind password in the clear.
     applyTlsOptions(out.ld, verifyTls);
     int rc = ldap_start_tls_s(out.ld, nullptr, nullptr);
-    if (rc != LDAP_SUCCESS) return tlsFail(out.ld, rc, "starttls", tok, kind, msg);
+    if (rc != LDAP_SUCCESS) return tlsFail(out.ld, rc, "starttls", ctx, fail);
   }
   return true;
 }
 
 // One protocol message with 100ms cancel/deadline ticks (the CQ-pump idiom grpc_sender uses).
-Wait waitMsg(LDAP *ld, int msgid, int all, CancelToken &tok, Clock::time_point deadline,
-             LDAPMessage **out, std::string &err) {
+Wait waitMsg(LDAP *ld, int msgid, int all, const Ctx &ctx, LDAPMessage **out, std::string &err) {
   for (;;) {
-    if (tok.cancelled()) return Wait::Cancelled;
-    if (Clock::now() >= deadline) return Wait::Deadline;
+    if (ctx.tok.cancelled()) return Wait::Cancelled;
+    if (Clock::now() >= ctx.deadline) return Wait::Deadline;
     timeval tv{0, 100 * 1000};
     int r = ldap_result(ld, msgid, all, &tv, out);
     if (r > 0) return Wait::Msg;
     if (r == 0) continue; // tick
-    if (tok.cancelled()) return Wait::Cancelled; // our shutdown() surfaces as -1
+    if (ctx.tok.cancelled()) return Wait::Cancelled; // our shutdown() surfaces as -1
     int ec = 0;
     ldap_get_option(ld, LDAP_OPT_RESULT_CODE, &ec);
     err = ldap_err2string(ec);
@@ -188,19 +195,18 @@ std::string errText(int rc, const std::string &diag) {
 }
 
 // Map a pump failure to a terminal error. Returns false always (caller: `return failPump(...)`-style).
-bool pumpFail(Wait w, const std::string &err, d::ErrorKind &kind, std::string &msg) {
+bool pumpFail(Wait w, const std::string &err, Failure &fail) {
   switch (w) {
-  case Wait::Cancelled: kind = d::ErrorKind::Cancelled; msg = "Cancelled"; break;
-  case Wait::Deadline: kind = d::ErrorKind::Timeout; msg = "ldap operation timed out"; break;
-  default: kind = d::ErrorKind::Network; msg = err.empty() ? "connection lost" : err; break;
+  case Wait::Cancelled: fail.kind = d::ErrorKind::Cancelled; fail.msg = "Cancelled"; break;
+  case Wait::Deadline: fail.kind = d::ErrorKind::Timeout; fail.msg = "ldap operation timed out"; break;
+  default: fail.kind = d::ErrorKind::Network; fail.msg = err.empty() ? "connection lost" : err; break;
   }
   return false;
 }
 
-// Async simple bind + pump. true -> protocol answer arrived (rc may still be 49); false -> kind/msg set.
-bool simpleBind(Conn &c, const std::string &dn, const std::string &pw, CancelToken &tok,
-                Clock::time_point deadline, int &rc, std::string &diag, d::ErrorKind &kind,
-                std::string &msg) {
+// Async simple bind + pump. true -> protocol answer arrived (rc may still be 49); false -> fail set.
+bool simpleBind(Conn &c, const std::string &dn, const std::string &pw, const Ctx &ctx, Reply &reply,
+                Failure &fail) {
   berval cred;
   cred.bv_val = const_cast<char *>(pw.data());
   cred.bv_len = pw.size();
@@ -208,17 +214,17 @@ bool simpleBind(Conn &c, const std::string &dn, const std::string &pw, CancelTok
   int r = ldap_sasl_bind(c.ld, dn.empty() ? nullptr : dn.c_str(), LDAP_SASL_SIMPLE, &cred, nullptr,
                          nullptr, &msgid);
   if (r != LDAP_SUCCESS) {
-    if (tok.cancelled()) { kind = d::ErrorKind::Cancelled; msg = "Cancelled"; return false; }
-    kind = d::ErrorKind::Network; msg = errText(r, "");
+    if (ctx.tok.cancelled()) { fail.kind = d::ErrorKind::Cancelled; fail.msg = "Cancelled"; return false; }
+    fail.kind = d::ErrorKind::Network; fail.msg = errText(r, "");
     return false;
   }
   LDAPMessage *res = nullptr;
   std::string err;
-  if (Wait w = waitMsg(c.ld, msgid, LDAP_MSG_ALL, tok, deadline, &res, err); w != Wait::Msg)
-    return pumpFail(w, err, kind, msg);
+  if (Wait w = waitMsg(c.ld, msgid, LDAP_MSG_ALL, ctx, &res, err); w != Wait::Msg)
+    return pumpFail(w, err, fail);
   char *dm = nullptr;
-  ldap_parse_result(c.ld, res, &rc, nullptr, &dm, nullptr, nullptr, 1); // frees res
-  if (dm) { diag = dm; ldap_memfree(dm); }
+  ldap_parse_result(c.ld, res, &reply.rc, nullptr, &dm, nullptr, nullptr, 1); // frees res
+  if (dm) { reply.diag = dm; ldap_memfree(dm); }
   return true;
 }
 

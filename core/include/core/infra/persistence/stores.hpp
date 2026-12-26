@@ -127,8 +127,10 @@ public:
     static bool isEncryptedValue(const std::string& value);
 
     std::vector<std::string> list() const;          // env names (reserved "Global" excluded)
+    // False = no file at all (normal for a never-saved "Global"); a file load() cannot read still exists.
+    bool exists(const std::string& name) const;
     Environment load(const std::string& name) const;
-    void save(const Environment&);                   // atomic
+    void save(const Environment&);                   // atomic; throws, writing nothing, if an Enc value cannot be encrypted
     void remove(const std::string& name);
     // (env/alias rename = UI view-model save-new + delete-old)
 
@@ -151,7 +153,12 @@ public:
     void setDefaults(const AppConfig& d) { defaults_ = d; }
     const AppConfig& defaults() const { return defaults_; }
     AppConfig load() const;                     // missing key/file -> fall back to defaults_
-    void save(const AppConfig&) const;          // atomic
+    // Atomic, owner-only (the file holds the passphrase); an unreadable file is first set aside, see below.
+    void save(const AppConfig&) const;
+    // The file is there but is not a JSON object, so load() answers with defaults_. A missing file is not unreadable.
+    bool unreadable() const;
+    // Where save() moves an unreadable file before replacing it; a copy already there is kept, not overwritten.
+    std::string unreadableCopyPath() const { return path_ + ".corrupt"; }
     const std::string& path() const { return path_; }
 private:
     std::string path_;

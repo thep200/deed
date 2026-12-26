@@ -16,27 +16,95 @@ void check(bool ok, const char *msg) {
 int run_field_json_tests() {
   using namespace core::domain;
 
-  // Headers round-trip preserves order + enabled flags.
+  // Headers: flat object, "//" key prefix = disabled, legacy [{key,value,enabled}] still reads.
   {
     std::vector<Header> hs;
     hs.push_back(Header::create("X-A", "1", true).take());
     hs.push_back(Header::create("X-B", "2", false).take());
     HeaderList list(std::move(hs));
-    auto rt = serial::jsonToHeaders(serial::headersToJson(list));
-    check(rt.isOk() && rt.value() == list, "headers round-trip");
-    auto bad = serial::jsonToHeaders("[{\"key\":\"bad header\",\"value\":\"v\",\"enabled\":1}]");
+    std::string txt = serial::headersToJson(list);
+    check(txt.find("\"//X-B\": \"2\"") != std::string::npos && txt.find("enabled") == std::string::npos,
+          "headers dump is a flat object with // prefix");
+    auto rt = serial::jsonToHeaders(txt); // keys come back sorted -> compare the canonical dump
+    check(rt.isOk() && rt.value().size() == 2 && serial::headersToJson(rt.value()) == txt, "headers round-trip");
+    auto legacy = serial::jsonToHeaders(R"([{"key":"X","value":"1","enabled":0}])");
+    check(legacy.isOk() && legacy.value().size() == 1 && !legacy.value().items()[0].enabled(),
+          "legacy headers array still reads");
+    auto num = serial::jsonToHeaders(R"({"X-N": 5, "X-T": true, "X-Z": null})");
+    check(num.isOk() && num.value().find("X-N")->value() == "5" && num.value().find("X-T")->value() == "true" &&
+              num.value().find("X-Z")->value() == "",
+          "non-string header values stringified");
+    auto bad = serial::jsonToHeaders(R"({"bad header": "v"})");
     check(!bad.isOk(), "invalid header name rejected");
     auto empty = serial::jsonToHeaders("");
     check(empty.isOk() && empty.value().empty(), "empty headers -> empty list");
+    check(serial::jsonToHeaders("{}").isOk() && serial::jsonToHeaders("[]").isOk(), "{} and legacy [] parse");
+    check(!serial::jsonToHeaders("\"x\"").isOk() && !serial::jsonToHeaders("5").isOk(), "non-object headers rejected");
   }
 
   {
     std::vector<QueryParam> ps;
     ps.push_back(QueryParam::create("a", "1", true).take());
     ps.push_back(QueryParam::create("b", "", true).take());
+    ps.push_back(QueryParam::create("c", "9", false).take());
     QueryParamList list(std::move(ps));
-    auto rt = serial::jsonToParams(serial::paramsToJson(list));
-    check(rt.isOk() && rt.value() == list, "params round-trip");
+    std::string ptxt = serial::paramsToJson(list);
+    auto rt = serial::jsonToParams(ptxt);
+    check(rt.isOk() && rt.value().size() == 3 && serial::paramsToJson(rt.value()) == ptxt, "params round-trip");
+
+    // URL bar query -> params text: decode, same key overwritten (+enabled), rest kept, fragment dropped.
+    auto sp = serial::splitUrlQueryIntoParams("https://h/p?a=7&b=x+y&%20z=1&=skip#frag", R"({"a":"0","//c":"9"})");
+    check(sp.isOk() && sp.value().changed && sp.value().url == "https://h/p", "split: url keeps part before ?");
+    if (sp.isOk()) {
+      auto merged = serial::jsonToParams(sp.value().paramsText).value();
+      auto key = [&](const std::string &k) -> const QueryParam * {
+        for (const auto &p : merged.items())
+          if (p.key() == k) return &p;
+        return nullptr;
+      };
+      check(key("a") && key("a")->value() == "7" && key("a")->enabled(), "split: same key overwritten");
+      check(key("b") && key("b")->value() == "x y", "split: '+' decoded");
+      check(key(" z") && key(" z")->value() == "1", "split: %20 decoded");
+      check(key("c") && !key("c")->enabled() && key("c")->value() == "9", "split: disabled line kept");
+      check(merged.size() == 4, "split: empty key skipped");
+    }
+    auto noq = serial::splitUrlQueryIntoParams("https://h/p", "{}");
+    check(noq.isOk() && !noq.value().changed && noq.value().url == "https://h/p", "split: no ? -> unchanged");
+    auto dis = serial::splitUrlQueryIntoParams("https://h/p?a=1", R"({"//a":"0"})");
+    check(dis.isOk() && serial::jsonToParams(dis.value().paramsText).value().items()[0].enabled(),
+          "split: disabled same key re-enabled");
+  }
+
+  {
+    auto md = GrpcMetadata::create({{"x-trace", "1", true}, {"authorization", "Bearer t", false}}).take();
+    std::string txt = serial::metadataToJson(md);
+    check(txt.find("\"//authorization\"") != std::string::npos, "metadata disabled -> // prefix");
+    auto rt = serial::jsonToMetadata(txt);
+    check(rt.isOk() && rt.value().entries().size() == 2 && serial::metadataToJson(rt.value()) == txt, "metadata round-trip");
+    check(serial::jsonToMetadata(R"({"//Bad Key": "v"})").isOk(), "disabled metadata skips key validation");
+    check(!serial::jsonToMetadata(R"({"Bad Key": "v"})").isOk(), "enabled metadata key validated");
+    auto legacy = serial::jsonToMetadata(R"([{"key":"x-a","value":"1","enabled":1}])");
+    check(legacy.isOk() && legacy.value().entries().size() == 1, "legacy metadata array reads");
+  }
+
+  {
+    KafkaMessage m;
+    m.key = MessageKey{"k1"};
+    m.value.value = "{\"a\":1}";
+    m.headers = {{"h1", "v1", true}, {"h2", "v2", false}};
+    std::string txt = serial::kafkaMessageToJson(m);
+    check(txt.find("\"//h2\": \"v2\"") != std::string::npos, "kafka headers dump as flat object");
+    auto rt = serial::jsonToKafkaMessage(txt);
+    check(rt.isOk() && rt.value().headers.size() == 2 && serial::kafkaMessageToJson(rt.value()) == txt,
+          "kafka message headers round-trip");
+    auto legacy = serial::jsonToKafkaMessage(R"({"key":"","value":{},"headers":[{"key":"h","value":"v","enabled":1}]})");
+    check(legacy.isOk() && legacy.value().headers.size() == 1, "kafka legacy headers array reads");
+    KafkaProduceConfig c{KafkaTopic::create("t").take()};
+    c.extra = {{"e1", "1", true}, {"e2", "2", false}};
+    std::string ctxt = serial::kafkaProduceConfigToJson(c);
+    auto rc = serial::jsonToKafkaProduceConfig(ctxt);
+    check(rc.isOk() && rc.value().extra.size() == 2 && serial::kafkaProduceConfigToJson(rc.value()) == ctxt,
+          "kafka produce extra round-trip");
   }
 
   {
@@ -96,8 +164,19 @@ int run_field_json_tests() {
     auto rr = serial::jsonToBody(serial::bodyToJson(raw));
     check(rr.isOk() && rr.value() == raw, "body raw(json) round-trip");
     Body form = Body::formUrlEncoded({{"a", "1", true}, {"b", "2", false}});
-    auto rf = serial::jsonToBody(serial::bodyToJson(form));
-    check(rf.isOk() && rf.value() == form, "body form-urlencoded round-trip");
+    std::string ftxt = serial::bodyToJson(form);
+    check(ftxt.find("\"//b\": \"2\"") != std::string::npos, "form fields dump as flat object");
+    auto rf = serial::jsonToBody(ftxt);
+    check(rf.isOk() && serial::bodyToJson(rf.value()) == ftxt, "body form-urlencoded round-trip");
+    auto legacyForm = serial::jsonToBody(
+        R"({"mode":"form-urlencoded","formUrlEncoded":[{"key":"a","value":"1","enabled":1},{"key":"b","value":"2","enabled":0}]})");
+    check(legacyForm.isOk() && serial::bodyToJson(legacyForm.value()) == ftxt, "legacy form array reads");
+    auto eb = serial::bodyToEditor(form);
+    auto fe = serial::bodyFromEditor(eb.mode, eb.content);
+    check(eb.mode == "form-urlencoded" && fe.isOk() && serial::bodyToJson(fe.value()) == ftxt, "form editor round-trip");
+    auto feLegacy = serial::bodyFromEditor(
+        "form-urlencoded", R"([{"key":"a","value":"1","enabled":1},{"key":"b","value":"2","enabled":0}])");
+    check(feLegacy.isOk() && serial::bodyToJson(feLegacy.value()) == ftxt, "form editor legacy array reads");
     Body mp = Body::multipart({{"f", PartKind::File, "", "/tmp/x", true}}).take();
     auto rm = serial::jsonToBody(serial::bodyToJson(mp));
     check(rm.isOk() && rm.value() == mp, "body multipart round-trip");

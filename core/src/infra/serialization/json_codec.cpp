@@ -46,7 +46,7 @@ Environment envFromJson(const json& j) {
         for (const auto& k : *it) {
             EnvKey ek;
             ek.key = getStr(k, "key");
-            ek.value = getStr(k, "value");   // "enc:v1:..." when encrypted at rest (env_crypto)
+            ek.value = getStr(k, "value");   // "enc:vN:..." when encrypted at rest (env_crypto)
             ek.enabled = getBool(k, "enabled", true);
             ek.secret = getBool(k, "secret", false);
             e.keys.push_back(ek);

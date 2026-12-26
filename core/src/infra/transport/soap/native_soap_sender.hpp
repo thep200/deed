@@ -18,7 +18,7 @@ std::string extractFaultString(const std::string &body);
 
 class NativeSoapSender final : public TypedSender<domain::SoapRequest> {
 protected:
-  // Cancel rides the token straight through to the inner HTTP POST — no close() routing needed.
+  // Cancel rides the token straight through to the inner HTTP POST.
   domain::Status executeTyped(const domain::RequestModel &resolved, const domain::SoapRequest &soap,
                               domain::IResponseSink &sink,
                               const domain::ICancellationToken &cancel) override;

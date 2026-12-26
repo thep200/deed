@@ -9,7 +9,14 @@ add_executable(core_tests core_tests/test_main.cpp core_tests/stream_sink_test.c
                core_tests/field_json_test.cpp core_tests/gql_introspection_test.cpp
                core_tests/oauth2_provider_test.cpp core_tests/avro_serde_test.cpp
                core_tests/soap_test.cpp core_tests/order_key_test.cpp
-               core_tests/ldap_test.cpp)
+               core_tests/ldap_test.cpp core_tests/session_routing_test.cpp
+               core_tests/env_crypto_test.cpp core_tests/thread_pool_test.cpp
+               core_tests/stream_pool_test.cpp core_tests/fs_util_test.cpp
+               core_tests/ram_cache_driver_test.cpp core_tests/disk_cache_driver_test.cpp
+               core_tests/response_cache_test.cpp core_tests/collection_ordering_test.cpp
+               core_tests/environment_store_test.cpp core_tests/client_teardown_test.cpp
+               core_tests/cache_codec_test.cpp core_tests/disk_cache_recovery_test.cpp
+               core_tests/app_config_store_test.cpp core_tests/send_validation_test.cpp)
 target_link_libraries(core_tests PRIVATE core)
 # White-box access to infra mappers/sagas (core/src).
 target_include_directories(core_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/src)
@@ -26,8 +33,7 @@ add_test(NAME domain_tests COMMAND domain_tests)
 add_test(NAME domain_purity
          COMMAND ${CMAKE_COMMAND} -E env bash ${CMAKE_SOURCE_DIR}/scripts/check_domain_purity.sh ${CMAKE_SOURCE_DIR})
 
-# RESTRUCTURE_PLAN §5: architecture gate — fail if legacy parallel dirs re-appear, domain depends on
-# app/infra, or transport libs leak outside src/infra/transport. Locks the 3-layer cleanup in place.
+# RESTRUCTURE_PLAN §5 architecture gate: layer rules, no legacy dirs, ui/app include allowlists, no stale allowlist entry.
 add_test(NAME layering_gate
          COMMAND ${CMAKE_COMMAND} -E env bash ${CMAKE_SOURCE_DIR}/scripts/check_layering.sh ${CMAKE_SOURCE_DIR})
 

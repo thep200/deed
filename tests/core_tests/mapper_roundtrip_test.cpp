@@ -30,11 +30,14 @@ static void roundtrip(const RequestModel &model, const char *label) {
   RT_CHECK(back.value() == model, label);
 }
 
+// kv codecs emit sorted keys ("//" disabled lines first) — list entries in that order so domain == survives.
 static void test_http() {
   HttpRequest::Parts p{HttpMethod::Post, Url::create("https://api.example.com/users").take()};
   p.params = QueryParamList(std::vector<QueryParam>{QueryParam::create("page", "1").value()});
-  p.headers = HeaderList(std::vector<Header>{Header::create("Content-Type", "application/json").value(),
-                                             Header::create("X-Off", "x", false).value()});
+  p.pathVariables = PathVariableList(std::vector<PathVariable>{PathVariable::create("off", "x", false).value(),
+                                                               PathVariable::create("id", "7").value()});
+  p.headers = HeaderList(std::vector<Header>{Header::create("X-Off", "x", false).value(),
+                                             Header::create("Content-Type", "application/json").value()});
   p.body = Body::raw(RawSubtype::Json, "{\"a\":1}");
   p.auth = Auth::bearer("tok123").value();
   auto m = RequestModel::create(RequestId("req_http_1"), "Create User", 0, cfg(),
@@ -44,7 +47,7 @@ static void test_http() {
 
 static void test_http_form_body() {
   HttpRequest::Parts p{HttpMethod::Put, Url::create("https://api/x").take()};
-  p.body = Body::formUrlEncoded({{"k1", "v1", true}, {"k2", "v2", false}});
+  p.body = Body::formUrlEncoded({{"k2", "v2", false}, {"k1", "v1", true}});
   auto m = RequestModel::create(RequestId("req_http_2"), "Form", 1, cfg(),
                                 HttpRequest::create(std::move(p)).take());
   roundtrip(m.value(), "http form-body roundtrip");
