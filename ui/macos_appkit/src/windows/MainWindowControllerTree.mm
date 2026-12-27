@@ -11,30 +11,15 @@
     if ([p runModal] == NSModalResponseOK) [self openCollectionRoot:p.URL.path];
 }
 
-// App-config defaults read from .env (DeedConfig). Used when config.json lacks a key,
-// so users can tweak defaults via .env without editing code.
-- (core::AppConfig)appDefaultsFromEnv {
-    DeedConfig *dc = [DeedConfig shared];
-    core::AppConfig d;
-    d.fontName = S([dc stringFor:@"FONT_NAME" def:@""]);
-    d.fontSize = (int)[dc intFor:@"FONT_SIZE" def:core::kDefaultFontSize];
-    d.ramCacheSizeMb = (int)[dc intFor:@"RAM_CACHE_SIZE" def:core::kDefaultRamCacheSizeMb];
-    d.diskCacheSizeMb = (int)[dc intFor:@"DISK_CACHE_SIZE" def:core::kDefaultDiskCacheSizeMb];
-    return d;
-}
-
 - (void)openCollectionRoot:(NSString *)path {
+    if (path.length == 0) return;
     if (![self commitConfigOrConfirm]) return;    // Settings/Environments edits belong to the collection being left
     if (![self autosaveOrConfirmLeave]) return;   // autosave failed and the user keeps the open request
-    [self cancelInFlightForSwitch];   // the old client goes below: its late events must not land in the new collection
-    _loadReqSeq++;                    // a request load still in flight belongs to the old collection
-    [self leaveConfigScreen];
-    [_expandedFolders removeAllObjects];   // new collection: reset fold state (folded by default)
-    _root = path.UTF8String;
+    try { [self flushCaches]; } catch (...) {}    // same folder reopened: the new client reads what the old one still held
     // CoreApiClient owns its own stores + response cache. .env tunables (read by DeedConfig;
     // Core never reads .env) map into its Config.
     core::app::CoreApiClient::Config cfg;
-    cfg.collectionRoot = _root;
+    cfg.collectionRoot = path.UTF8String;
     DeedConfig *dc = [DeedConfig shared];
     cfg.ramCacheMaxMb = (int)[dc intFor:@"RAM_CACHE_SIZE_MAX" def:0];
     cfg.ramCacheMinMb = (int)[dc intFor:@"RAM_CACHE_SIZE_MIN" def:0];
@@ -56,10 +41,28 @@
     cfg.defaultTimeoutMs = (long long)[dc intFor:@"DEFAULT_TIMEOUT_MS" def:0];
     cfg.defaultVerifyTls = [dc boolFor:@"VERIFY_TLS" def:YES];
     cfg.appDefaults = [self appDefaultsFromEnv];   // app-config defaults from .env
-    _apiClient = core::app::CoreApiClient::create(std::move(cfg));
+    // create() throws (store error, no worker thread): nothing of the open collection is touched before it succeeds.
+    std::shared_ptr<core::app::CoreApiClient> fresh;
+    NSString *why = nil;
+    try { fresh = core::app::CoreApiClient::create(std::move(cfg)); }
+    catch (const std::exception &e) { why = N(e.what()); }
+    catch (...) { why = @"unknown error"; }
+    if (!fresh) { [self toastWarn:[NSString stringWithFormat:StrFmtToastOpenCollectionFailed, why ?: @""]]; return; }
+
+    [self cancelInFlightForSwitch];   // the old client goes below: its late events must not land in the new collection
+    _currentHandle = ++_apiHandleCounter;   // a response still being formatted off main belongs to the old collection
+    _loadReqSeq++;                    // a request load still in flight belongs to the old collection
+    _grpcMethodsReqSeq++;             // so does an RPC list
+    [self invalidateGqlSchema];       // and a schema: orphans the fetch and clears its fetching flag
+    [self showSavedGrpcMethodLabel];  // takes the popup out of "fetching"
+    [self leaveConfigScreen];
+    [_expandedFolders removeAllObjects];   // new collection: reset fold state (folded by default)
+    _root = path.UTF8String;
+    _apiClient = fresh;
     [_envVC.view removeFromSuperview];   // the old controller's grid would stay in the config pane
     _envVC = [[EnvWindowController alloc] initWithEnvRepo:&_apiClient->environments()
-                                                 session:&_apiClient->session()];
+                                                 session:&_apiClient->session()
+                                                   owner:_apiClient];
     // Remember this folder in app-support so it reopens next time.
     try { core::AppConfig ac = _apiClient->appConfig().load(); ac.lastCollectionRoot = _root;
           _apiClient->appConfig().save(ac); } catch (...) {}

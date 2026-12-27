@@ -16,7 +16,8 @@ add_executable(core_tests core_tests/test_main.cpp core_tests/stream_sink_test.c
                core_tests/response_cache_test.cpp core_tests/collection_ordering_test.cpp
                core_tests/environment_store_test.cpp core_tests/client_teardown_test.cpp
                core_tests/cache_codec_test.cpp core_tests/disk_cache_recovery_test.cpp
-               core_tests/app_config_store_test.cpp core_tests/send_validation_test.cpp)
+               core_tests/app_config_store_test.cpp core_tests/send_validation_test.cpp
+               core_tests/base64_test.cpp)
 target_link_libraries(core_tests PRIVATE core)
 # White-box access to infra mappers/sagas (core/src).
 target_include_directories(core_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/src)

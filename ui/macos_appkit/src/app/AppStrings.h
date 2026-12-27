@@ -176,6 +176,7 @@ extern NSString *const StrFmtEnvExists;     // duplicate-env dialog (with name)
 
 #pragma mark - Toast / status
 extern NSString *const StrToastOpenFolderFirst;
+extern NSString *const StrFmtToastOpenCollectionFailed;   // "Could not open collection: %@"  (reason)
 extern NSString *const StrToastNoEnvs;      // env dropdown with zero envs
 extern NSString *const StrToastUnaryOnly;
 extern NSString *const StrToastWsEmptyFrame;

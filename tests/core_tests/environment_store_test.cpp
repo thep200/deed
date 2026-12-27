@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include <unistd.h>
@@ -292,6 +293,47 @@ static void test_missing_vs_unreadable(const std::string& parentRoot) {
           "a removed Global is missing again");
 }
 
+// A remove the filesystem refuses is reported; removing what is not there is not a failure.
+static void test_remove_failure_is_reported(const std::string& parentRoot) {
+    std::printf("[env remove failure]\n");
+    std::string root = (fs::path(parentRoot) / "envremove").string();
+    fs::create_directories(root);
+    EnvironmentStore store(root);
+    const fs::path envDir = fs::path(root) / "environments";
+    auto removeError = [&](const std::string& name) -> std::string {   // empty = no throw
+        try { store.remove(name); }
+        catch (const std::runtime_error& e) { return *e.what() ? e.what() : "<no message>"; }
+        catch (...) { return "<not a runtime_error>"; }
+        return std::string();
+    };
+
+    CHECK(removeError("Never").empty(), "removing with no environments directory is a silent no-op");
+    Environment dev; dev.name = "Dev";
+    dev.keys.push_back({"baseUrl", "http://dev", true});
+    store.save(dev);
+    CHECK(removeError("Never").empty() && store.exists("Dev"), "removing a missing environment is a silent no-op");
+
+    // A non-empty directory under the environment's file name cannot be unlinked, whoever runs the test.
+    fs::create_directories(envDir / "Stuck.json" / "inner");
+    const auto e0 = store.epoch();
+    const std::string stuck = removeError("Stuck");
+    const std::string prefix = "cannot remove environment 'Stuck': ";
+    CHECK(stuck.rfind(prefix, 0) == 0 && stuck.size() > prefix.size(),
+          "a failed remove throws runtime_error with the name and the reason");
+    CHECK(fs::exists(envDir / "Stuck.json") && store.epoch() == e0, "a failed remove changes nothing");
+
+    if (::geteuid() != 0) {   // root unlinks through directory permissions
+        fs::permissions(envDir, fs::perms::owner_read | fs::perms::owner_exec);
+        const std::string denied = removeError("Dev");
+        fs::permissions(envDir, fs::perms::owner_all);
+        CHECK(denied.find("cannot remove environment 'Dev': ") == 0 && store.exists("Dev"),
+              "a remove the directory refuses throws and leaves the file");
+    }
+
+    const auto e1 = store.epoch();
+    CHECK(removeError("Dev").empty() && !store.exists("Dev") && store.epoch() > e1, "a remove that works still removes and bumps epoch");
+}
+
 int run_environment_store_tests() {
     std::string root = testfs::makeTempRoot("environment_store");
 
@@ -299,6 +341,7 @@ int run_environment_store_tests() {
     test_env_and_secret(root);
     test_global_env(root);
     test_missing_vs_unreadable(root);
+    test_remove_failure_is_reported(root);
     test_env_encryption(root);
 
     fs::remove_all(root);

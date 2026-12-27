@@ -34,6 +34,7 @@ int run_env_crypto_tests();
 int run_thread_pool_tests();
 int run_stream_pool_tests();
 int run_fs_util_tests();
+int run_base64_tests();
 int run_cache_codec_tests();
 int run_ram_cache_driver_tests();
 int run_disk_cache_driver_tests();
@@ -75,6 +76,7 @@ int main() {
     failed += run_thread_pool_tests();
     failed += run_stream_pool_tests();
     failed += run_fs_util_tests();
+    failed += run_base64_tests();
     failed += run_cache_codec_tests();
     failed += run_ram_cache_driver_tests();
     failed += run_disk_cache_driver_tests();

@@ -4,6 +4,7 @@
 #include <fstream>
 #include <string>
 
+#include "core/app/core_api_client.hpp"
 #include "core/infra/cache/cache.hpp"
 #include "core/infra/persistence/stores.hpp"
 #include "app/cache_config.hpp" // detail::buildCacheConfig (core/src; white-box include path)
@@ -202,6 +203,38 @@ static void test_app_config_defaults(const std::string& root) {
     fs::remove(cfgPath);
 }
 
+// A client opened without a response cache must leave another client's cached files alone, whatever its own cap.
+static void test_client_without_cache_keeps_files(const std::string& root) {
+    std::printf("[client_without_cache]\n");
+    const std::string coll = (fs::path(root) / "coll_nocache").string();
+    const std::string cfgPath = (fs::path(root) / "appcfg_nocache.json").string();
+    const fs::path respDir = fs::path(coll) / ".session" / "responses";
+    fs::create_directories(coll);
+    {
+        CacheConfig roomy;
+        roomy.diskEffBytes = 64ull * 1024 * 1024;
+        auto seed = ResponseCache::create(roomy, (fs::path(coll) / ".session").string());
+        seed->put("first", mkRec(700 * 1024, 200));
+        seed->put("second", mkRec(700 * 1024, 200));
+        seed->flush();
+    }
+    AppConfig small;
+    small.diskCacheSizeMb = 1;   // both records together are over this cap
+    AppConfigStore(cfgPath).save(small);
+    auto recordsOnDisk = [&] { return (int)fs::exists(respDir / "first.json") + (int)fs::exists(respDir / "second.json"); };
+    CHECK_EQ(recordsOnDisk(), 2, "both records seeded on disk");
+
+    core::app::CoreApiClient::Config cfg{coll, cfgPath};
+    cfg.responseCache = false;
+    { auto client = core::app::CoreApiClient::create(cfg); }
+    CHECK_EQ(recordsOnDisk(), 2, "a client without a cache evicts nothing");
+
+    cfg.responseCache = true;
+    { auto client = core::app::CoreApiClient::create(cfg); }
+    CHECK(recordsOnDisk() < 2, "a client with a cache applies its lower cap at open");
+    fs::remove_all(coll); fs::remove(cfgPath);
+}
+
 int run_cache_config_tests() {
     std::string root = testfs::makeTempRoot("cache_config");
 
@@ -209,6 +242,7 @@ int run_cache_config_tests() {
     test_cache_durability(root);
     test_cache_config_clamp(root);
     test_app_config_defaults(root);
+    test_client_without_cache_keeps_files(root);
 
     fs::remove_all(root);
     std::printf("  cache_config: %d passed, %d failed\n", g_pass, g_fail);

@@ -120,10 +120,18 @@ static void test_graphql_variables_validated() {
     SG_CHECK(r.events.size() == 1 && f && f->error.kind == ErrorKind::Parse && !f->error.message.empty(),
              "graphql: invalid variables -> one EvFailed{Parse} carrying the parser's message");
   }
-  for (const char *good : {"{\"id\": \"7\"}", "{}", "", " \n\t"}) {
+  for (const char *notObject : {"[1]", "\"x\"", "5", "true", " \n[{\"id\": 1}]", "-1.5"}) {
+    Run r = run(notObject);
+    const auto *f = r.events.empty() ? nullptr : r.events.back().get<EvFailed>();
+    SG_CHECK(!r.executed, "graphql: sender not invoked on variables that are not an object");
+    SG_CHECK(r.events.size() == 1 && f && f->error.kind == ErrorKind::Parse &&
+                 f->error.message.find("must be a JSON object") != std::string::npos,
+             "graphql: non-object variables -> one EvFailed{Parse} naming the required shape");
+  }
+  for (const char *good : {"{\"id\": \"7\"}", "{}", "", " \n\t", "null", " null\n", "\n {\"ids\": [1, 2]}"}) {
     Run r = run(good);
     SG_CHECK(r.executed && !r.events.empty() && r.events.back().is<EvCompleted>(),
-             "graphql: valid, empty or blank variables are sent");
+             "graphql: object, null, empty or blank variables are sent");
   }
 }
 

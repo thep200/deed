@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
+#include "infra/serialization/base64.hpp"
 #include "infra/serialization/json_codec.hpp"
 
 namespace core::cachecodec {
@@ -18,7 +20,21 @@ using core::codec::getInt;
 using core::codec::getStr;
 
 const char kB64[] = "b64";
-const char kB64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Continuation bytes after lead byte c (>= 0x80); 0 for a byte that cannot start a sequence.
+int utf8TailCount(unsigned char c) {
+    if (c >= 0xC2 && c <= 0xDF) return 1;
+    if (c >= 0xE0 && c <= 0xEF) return 2;
+    if (c >= 0xF0 && c <= 0xF4) return 3;
+    return 0;
+}
+
+// Second-byte range for lead c: rules out overlongs, surrogates and > U+10FFFF.
+bool utf8SecondByteOk(unsigned char c, unsigned char second) {
+    const unsigned char lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80;
+    const unsigned char hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+    return second >= lo && second <= hi;
+}
 
 // Well-formed UTF-8 per RFC 3629: exactly the strings a strict dump() writes without throwing.
 bool isUtf8(const std::string& s) {
@@ -27,13 +43,8 @@ bool isUtf8(const std::string& s) {
     while (p < end) {
         const unsigned char c = *p;
         if (c < 0x80) { ++p; continue; }
-        int tail = 0;
-        unsigned char lo = 0x80, hi = 0xBF;   // bounds of the second byte: no overlongs, surrogates or > U+10FFFF
-        if (c >= 0xC2 && c <= 0xDF) tail = 1;
-        else if (c >= 0xE0 && c <= 0xEF) { tail = 2; if (c == 0xE0) lo = 0xA0; else if (c == 0xED) hi = 0x9F; }
-        else if (c >= 0xF0 && c <= 0xF4) { tail = 3; if (c == 0xF0) lo = 0x90; else if (c == 0xF4) hi = 0x8F; }
-        else return false;
-        if (end - p <= tail || p[1] < lo || p[1] > hi) return false;
+        const int tail = utf8TailCount(c);
+        if (tail == 0 || end - p <= tail || !utf8SecondByteOk(c, p[1])) return false;
         for (int i = 2; i <= tail; ++i)
             if ((p[i] & 0xC0) != 0x80) return false;
         p += tail + 1;
@@ -41,58 +52,19 @@ bool isUtf8(const std::string& s) {
     return true;
 }
 
-std::string base64Encode(const std::string& in) {
-    const auto byteAt = [&in](std::size_t k) { return static_cast<std::uint32_t>(static_cast<unsigned char>(in[k])); };
-    std::string out((in.size() + 2) / 3 * 4, '=');
-    std::size_t o = 0;
-    for (std::size_t i = 0; i < in.size(); i += 3, o += 4) {
-        const std::size_t n = in.size() - i < 3 ? in.size() - i : 3;
-        std::uint32_t v = byteAt(i) << 16;
-        if (n > 1) v |= byteAt(i + 1) << 8;
-        if (n > 2) v |= byteAt(i + 2);
-        out[o] = kB64Alphabet[(v >> 18) & 63];
-        out[o + 1] = kB64Alphabet[(v >> 12) & 63];
-        if (n > 1) out[o + 2] = kB64Alphabet[(v >> 6) & 63];
-        if (n > 2) out[o + 3] = kB64Alphabet[v & 63];
-    }
-    return out;
-}
-
-int base64Value(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
 // Strict (padded, no whitespace): a damaged value throws so the whole record counts as corrupt.
 std::string base64Decode(const std::string& in) {
     if (in.size() % 4 != 0) throw std::runtime_error("cache record: bad base64 length");
-    std::string out;
-    out.reserve(in.size() / 4 * 3);
-    for (std::size_t i = 0; i < in.size(); i += 4) {
-        int pad = 0;
-        if (i + 4 == in.size()) pad = in[i + 3] != '=' ? 0 : in[i + 2] != '=' ? 1 : 2;
-        std::uint32_t v = 0;
-        for (int k = 0; k < 4; ++k) {
-            const int digit = k < 4 - pad ? base64Value(in[i + k]) : 0;
-            if (digit < 0) throw std::runtime_error("cache record: bad base64 character");
-            v = (v << 6) | static_cast<std::uint32_t>(digit);
-        }
-        out += static_cast<char>((v >> 16) & 0xFF);
-        if (pad < 2) out += static_cast<char>((v >> 8) & 0xFF);
-        if (pad < 1) out += static_cast<char>(v & 0xFF);
-    }
-    return out;
+    auto out = core::base64::decode(in);
+    if (!out) throw std::runtime_error("cache record: bad base64 character");
+    return std::move(*out);
 }
 
 // UTF-8 text stays a plain JSON string (the format older files use); any other bytes become {"b64": "..."}.
 json textToJson(const std::string& s) {
     if (isUtf8(s)) return s;
     json marked = json::object();
-    marked[kB64] = base64Encode(s);
+    marked[kB64] = core::base64::encode(s);
     return marked;
 }
 std::string textFrom(const json& j, const char* key) {

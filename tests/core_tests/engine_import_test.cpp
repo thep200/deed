@@ -327,6 +327,46 @@ static void test_curl_flag_clusters() {
     CHECK(longFlag.ok && longFlag.unknown == Skipped{"--bogus"}, "long flags are not split into letters");
 }
 
+// A long option the importer has no use for still takes its value with it, in both spellings.
+static void test_curl_long_value_flags() {
+    std::printf("[curl_long_value_flags]\n");
+    CurlImporter curl;
+    using Skipped = std::vector<std::string>;
+    auto urlOf = [](const core::ImportParseResult& r) { return impv::httpOf(r).url().raw(); };
+
+    for (const char* opt : {"--proxy", "--cacert", "--cert", "--key", "--write-out", "--retry", "--resolve", "--interface"}) {
+        const std::string o = opt;
+        auto spaced = curl.parse("curl " + o + " v.al:1 http://x.test/a");
+        CHECK(spaced.ok && urlOf(spaced) == "http://x.test/a" && spaced.unknown == Skipped{o + " v.al:1"},
+              "--opt value: the value is not the URL and is reported once with its option");
+        auto inlined = curl.parse("curl " + o + "=v.al:1 http://x.test/a");
+        CHECK(inlined.ok && urlOf(inlined) == "http://x.test/a" && inlined.unknown == Skipped{o + " v.al:1"},
+              "--opt=value: reported the same way");
+        auto after = curl.parse("curl http://x.test/a " + o + " v.al:1");
+        CHECK(after.ok && urlOf(after) == "http://x.test/a" && after.unknown == Skipped{o + " v.al:1"},
+              "--opt value after the URL: the value is not reported on its own");
+    }
+
+    auto mixed = curl.parse("curl --proxy http://p.test:3128 -X POST --retry 3 -H 'X-A: 1' --cacert ca.pem http://x.test/a");
+    const auto& mh = impv::httpOf(mixed);
+    CHECK(mixed.ok && urlOf(mixed) == "http://x.test/a" && core::domain::toString(mh.method()) == "POST" &&
+              mh.headers().size() == 1 &&
+              mixed.unknown == (Skipped{"--proxy http://p.test:3128", "--retry 3", "--cacert ca.pem"}),
+          "skipped long options do not disturb the supported ones around them");
+
+    auto last = curl.parse("curl http://x.test/a --proxy");
+    CHECK(last.ok && last.unknown == Skipped{"--proxy"}, "a value option at the end is reported alone");
+
+    // Supported value options keep their meaning; a long option without a value takes nothing.
+    auto supported = curl.parse("curl --max-time 2.5 --connect-timeout=4 --output out.bin --location http://x.test/a");
+    CHECK(supported.ok && supported.unknown.empty() && urlOf(supported) == "http://x.test/a" &&
+              supported.model->config().timeout.millis() == 4000,
+          "supported long options are still applied and not reported");
+    auto flagOnly = curl.parse("curl --http2 http://x.test/a");
+    CHECK(flagOnly.ok && flagOnly.unknown == Skipped{"--http2"} && urlOf(flagOnly) == "http://x.test/a",
+          "an unknown long option without a value does not take the URL");
+}
+
 int run_engine_import_tests() {
     std::string root = testfs::makeTempRoot("engine_import");
 
@@ -334,6 +374,7 @@ int run_engine_import_tests() {
     test_importers();
     test_audit_fixes();
     test_curl_flag_clusters();
+    test_curl_long_value_flags();
 
     fs::remove_all(root);
     std::printf("  engine_import: %d passed, %d failed\n", g_pass, g_fail);

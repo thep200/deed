@@ -24,11 +24,10 @@ static NSString *ImportKindDetected(core::domain::ImportKind k) {
 
 // Run the importer via IImportService (CoreApiClient) — returns a DOMAIN RequestModel inside
 // core::ImportParseResult. Pure + thread-safe -> safe to call from the background import queue.
-static core::ImportParseResult GqlRunImport(MainWindowController *self, core::domain::ImportKind kind,
+static core::ImportParseResult GqlRunImport(const core::app::CoreApiClient &api, core::domain::ImportKind kind,
                                             const char *t) {
     core::ImportParseResult out;
-    if (!self->_apiClient) { out.ok = false; out.error = "import unavailable"; return out; }
-    auto r = self->_apiClient->importText(t, kind);
+    auto r = api.importText(t, kind);
     if (!r.isOk()) { out.ok = false; out.error = r.error().message; return out; }
     out.ok = true;
     out.model = r.value().model;
@@ -41,12 +40,14 @@ static core::ImportParseResult GqlRunImport(MainWindowController *self, core::do
 - (void)importNow:(NSString *)text kind:(core::domain::ImportKind)kind {
     if (!_apiClient) return;
     NSString *t = [text copy];
+    std::string openId = _currentId;   // applyImport replaces the OPEN request: it must still be this one
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // ivar is main-thread only
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        MainWindowController *s = ws; if (!s || !s->_apiClient) return;
-        __block core::ImportParseResult rb = GqlRunImport(s, kind, t.UTF8String);
+        __block core::ImportParseResult rb = GqlRunImport(*api, kind, t.UTF8String);
         dispatch_async(dispatch_get_main_queue(), ^{
-            MainWindowController *s2 = ws; if (!s2) return;
+            MainWindowController *s2 = ws;
+            if (!s2 || s2->_apiClient != api || s2->_currentId != openId) return;   // collection or request switched -> drop
             if (!rb.ok || !rb.model) {
                 [s2 toastWarn:[NSString stringWithFormat:StrFmtToastImportFailed,
                                ImportKindLabel(kind), rb.error.c_str()]];
@@ -68,12 +69,14 @@ static core::ImportParseResult GqlRunImport(MainWindowController *self, core::do
 - (void)offerImport:(NSString *)text kind:(core::domain::ImportKind)kind {
     if (!_apiClient) return;
     NSString *t = [text copy];
+    std::string openId = _currentId;   // applyImport replaces the OPEN request: it must still be this one
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // ivar is main-thread only
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        MainWindowController *s = ws; if (!s || !s->_apiClient) return;
-        __block core::ImportParseResult rb = GqlRunImport(s, kind, t.UTF8String);
+        __block core::ImportParseResult rb = GqlRunImport(*api, kind, t.UTF8String);
         dispatch_async(dispatch_get_main_queue(), ^{
-            MainWindowController *s2 = ws; if (!s2) return;
+            MainWindowController *s2 = ws;
+            if (!s2 || s2->_apiClient != api || s2->_currentId != openId) return;   // collection or request switched -> drop
             if (!rb.ok || !rb.model) {
                 [s2 toastWarn:[NSString stringWithFormat:StrFmtToastImportFailed,
                                ImportKindLabel(kind), rb.error.c_str()]];
@@ -93,6 +96,7 @@ static core::ImportParseResult GqlRunImport(MainWindowController *self, core::do
                                              defaultButton:1 cancelButton:0
                                                       icon:OS9AlertNote
                                                     parent:s2->_window];
+            if (s2->_apiClient != api || s2->_currentId != openId) return;   // a load can land while the dialog is modal
             if (choice == 1) [s2 applyImport:*rb.model];
             else [s2 restoreUrlField];   // cancel: restore the URL field to the open request's value
         });
@@ -122,6 +126,7 @@ static core::ImportParseResult GqlRunImport(MainWindowController *self, core::do
         d::RequestModel::create(_model->id(), _model->name(), _model->seq(), m.config(), m.payload()).take();
     _model = n;
     _hasResp = NO;
+    _grpcMethodsReqSeq++; _gqlSchemaReqSeq++;   // an RPC list or schema fetched for the replaced payload is stale
     [self setRequestType:n.type()];      // rebuild tabs for the new type (http <-> grpc)
     [self populateEditorsFromModel];
     [self setHasRequest:YES];

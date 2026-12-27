@@ -35,14 +35,10 @@
     [self relayout];
     [self updateStatus:@""];
 
-    if (streamsResponses) {
-        _streaming = YES;
-        [self streamViaApiClient];
-    } else {
-        _streaming = NO;
-        [self sendViaApiClient];
-    }
-    [self beginRequestTiming];   // live elapsed (+ size while streaming) on the status line
+    _streaming = streamsResponses;
+    [self beginRequestTiming];   // before the send: one that fails inside the call settles and stops the ticker
+    if (streamsResponses) [self streamViaApiClient];
+    else [self sendViaApiClient];
 }
 
 // Unary send through IApiClient. A UiObserver translates domain ResponseEvents back into the
@@ -167,13 +163,23 @@
     [self updateStatus:@""];
 
     [self refreshVarsForSend];   // {{vars}} resolve against the current active environment
-    if (!_model) { _sending = NO; [self toastWarn:@"no open request"]; [self relayout]; return; }
+    if (!_model) { [self wsConnectFailed:@"no open request"]; return; }
     uint64_t token = ++_streamToken;
     _apiObserver = std::make_shared<UiObserver>(self, token, 2 /*ws*/);
     auto r = _apiClient->send(*_model, _apiObserver);
     if (r.isOk()) { _apiExec = r.value(); _apiWsActive = YES; }
-    else { _sending = NO; [self toastWarn:N(r.error().message)]; [self relayout]; return; }
+    else { [self wsConnectFailed:N(r.error().message)]; return; }
     [self beginRequestTiming];
+}
+
+// The connect never started: same status line as a stream that failed, nothing shown in the pane or cached.
+- (void)wsConnectFailed:(NSString *)why {
+    _streaming = NO;
+    [self finishSending];
+    if (!_hasResp) _currentHandle = ++_apiHandleCounter;   // a cache read still in flight must not replace this line
+    _statusLabel.stringValue = [NSString stringWithFormat:StrFmtStreamError, StrStreamKindError, 0, why ?: @""];
+    _statusLabel.textColor = [NSColor colorWithCalibratedRed:0.6 green:0.0 blue:0.0 alpha:1.0];
+    [self toastWarn:why];
 }
 
 - (void)onCoreResponse:(uint64_t)handle response:(const core::domain::ApiResponse &)resp {
@@ -207,6 +213,7 @@
 - (void)onStreamOpenTransport:(int)transport token:(uint64_t)token {
     (void)transport;
     if (token != _streamToken) return;   // a stale stream's open -> ignore
+    _currentHandle = ++_apiHandleCounter;   // cached buffers still being formatted off main must not replace the live log
     _hasResp = NO;
     _streamEvents = 0;
     _streamBytes = 0;   // reset live size counter for this stream
@@ -313,23 +320,21 @@
 
 // Write cache on a BACKGROUND thread (async put, don't block UI); the cache is thread-safe.
 - (void)cacheResponseAsync:(const core::domain::ApiResponse &)resp forId:(const std::string &)reqId {
-    if (reqId.empty()) return;
+    if (reqId.empty() || !_apiClient) return;
     __block core::domain::ApiResponse copy = resp;   // own a copy across the background hop
     std::string id = reqId;
-    __weak MainWindowController *ws = self;
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // the cache of the collection that sent it
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        MainWindowController *s = ws;
-        if (s && s->_apiClient) s->_apiClient->cache().putResponse(id, std::move(copy)); // move, no 2nd copy
+        api->cache().putResponse(id, std::move(copy)); // move, no 2nd copy
     });
 }
 - (void)cacheErrorAsync:(const core::domain::ApiError &)err forId:(const std::string &)reqId {
-    if (reqId.empty()) return;
+    if (reqId.empty() || !_apiClient) return;
     core::domain::ApiError copy = err;
     std::string id = reqId;
-    __weak MainWindowController *ws = self;
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        MainWindowController *s = ws;
-        if (s && s->_apiClient) s->_apiClient->cache().putError(id, copy);
+        api->cache().putError(id, copy);
     });
 }
 

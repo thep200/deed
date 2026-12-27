@@ -233,18 +233,14 @@ static NSString *Trim(NSString *s) {
     if (nn && t.length) [self.delegate envGrid:self addAliasNamed:t];
 }
 
-// Env-name validator for add/rename: non-empty + no duplicate. Protected base name also rejected
-// case-insensitively (APFS filenames collide).
+// Case-insensitive: case twins share one file on a case-insensitive volume; `exclude` may change its own case.
 - (NSString * (^)(NSString *))envNameValidatorExcluding:(NSString *)exclude {
     __weak OS9EnvGrid *ws = self;
     return ^NSString *(NSString *s) {
         NSString *t = Trim(s);
         if (!t.length) return StrValNameEmpty;
         for (NSString *n in ws.envNames)
-            if (![n isEqualToString:exclude] && [n isEqualToString:t]) return StrValEnvExists;
-        if (ws.protectedFirstColumn && ws.envNames.count &&
-            ![ws.envNames[0] isEqualToString:exclude] &&
-            [ws.envNames[0] caseInsensitiveCompare:t] == NSOrderedSame) return StrValEnvExists;
+            if (![n isEqualToString:exclude] && [n caseInsensitiveCompare:t] == NSOrderedSame) return StrValEnvExists;
         return nil;
     };
 }

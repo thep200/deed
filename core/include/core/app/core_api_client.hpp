@@ -49,6 +49,8 @@ public:
     // gRPC streaming ceilings from .env (0 -> default):
     long long streamMaxEvents = 0; // STREAM_MAX_EVENTS
     int streamMaxBytesMb = 0;      // STREAM_MAX_BYTES_MB
+    // false -> no response cache: opening it enforces this client's disk cap on <root>/.session/responses.
+    bool responseCache = true;
   };
 
   static std::unique_ptr<CoreApiClient> create(Config cfg);

@@ -169,6 +169,7 @@ NSString *const StrFmtEnvExists = @"Environment \"%@\" already exists.";
 
 #pragma mark - Toast / status
 NSString *const StrToastOpenFolderFirst = @"Open a collection folder first";
+NSString *const StrFmtToastOpenCollectionFailed = @"Could not open collection: %@";
 NSString *const StrToastNoEnvs = @"No environments yet — add one in Settings → Environments";
 NSString *const StrToastUnaryOnly = @"POC supports unary gRPC only";
 NSString *const StrToastWsEmptyFrame = @"Type a message to send";

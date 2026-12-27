@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/infra/import/importer.hpp"
+#include "infra/import/curl_long_flags.hpp"
 #include "infra/import/shell_tokenize.hpp"
 #include "infra/transport/shared/dto_common.hpp"
 #include "infra/transport/shared/url_util.hpp"
@@ -276,9 +277,11 @@ void applyCurlToken(const std::vector<std::string>& tokens, size_t& i, CurlParse
         size_t eq = tk.find('=');
         if (eq != std::string::npos) { flag = tk.substr(0, eq); value = tk.substr(eq + 1); hasInline = true; }
     }
-    if (!hasInline && curlFlagTakesValue(flag))
+    const bool skipped = isSkippedValueLongFlag(flag);
+    if (!hasInline && (skipped || curlFlagTakesValue(flag)))
         value = (i + 1 < tokens.size()) ? tokens[++i] : "";
 
+    if (skipped) { st.acc.unknown.push_back(value.empty() ? flag : flag + " " + value); return; }
     if (applyCurlFlag(flag, value, st)) return;
 
     if (!tk.empty() && tk[0] == '-') st.acc.unknown.push_back(tk);

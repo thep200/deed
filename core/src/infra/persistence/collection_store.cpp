@@ -7,7 +7,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include "infra/serialization/json_codec.hpp"
 #include "core/infra/persistence/request_naming.hpp"
 #include "core/infra/persistence/stores.hpp"
 #include "infra/persistence/store_naming_util.hpp"
@@ -78,6 +77,57 @@ TreeNode buildRequestLeaf(const fs::path &fullPath,
   return leaf;
 }
 
+// isDir + name cached once: the comparator runs O(n log n) and filename().string() allocates per call.
+struct LevelEntry {
+  fs::directory_entry ent;
+  bool isDir;
+  std::string name;
+  std::string order;    // fractional-index prefix ("" = not ordered yet)
+  std::string sortName; // display name, used only for unordered entries
+};
+
+std::vector<LevelEntry> readLevelEntries(const fs::path &dir) {
+  std::vector<LevelEntry> entries;
+  std::error_code ec;
+  for (const auto &e : fs::directory_iterator(dir, ec)) {
+    // Do not follow symlinks (recursion cycles).
+    if (e.is_symlink())
+      continue;
+    LevelEntry en{e, e.is_directory(), e.path().filename().string(), "", ""};
+    SplitOrder so = splitOrderPrefix(en.name);
+    en.order = so.order;
+    // Foreign entries (no key) fall back to DISPLAY name — the raw filename leads with a random id.
+    en.sortName = en.isDir ? so.rest : normalizeDisplayName(parseRequestFilename(so.rest).slug);
+    if (en.sortName.empty()) en.sortName = so.rest;
+    entries.push_back(std::move(en));
+  }
+  return entries;
+}
+
+// Folders and requests share ONE key sequence; keyless (foreign) first, so they stay visible and new requests land last.
+bool levelEntryBefore(const LevelEntry &a, const LevelEntry &b) {
+  bool ka = !a.order.empty(), kb = !b.order.empty();
+  if (ka != kb)
+    return !ka; // keyless first
+  if (!ka)
+    return a.sortName < b.sortName;
+  return a.order < b.order;
+}
+
+bool isRequestFile(const LevelEntry &en) {
+  return en.ent.is_regular_file() && en.ent.path().extension() == ".json" &&
+         !isConfigFile(en.name) && !isHidden(en.name);
+}
+
+// Empty children: the UI expands a folder lazily.
+TreeNode foldedFolderNode(const std::string &fname, const std::string &relPath) {
+  TreeNode folder;
+  folder.isFolder = true;
+  folder.relPath = relPath;
+  folder.name = splitOrderPrefix(fname).rest; // strip the order prefix (NO de-slug)
+  return folder;
+}
+
 } // namespace
 
 CollectionStore::CollectionStore(std::string root) : root_(std::move(root)) {}
@@ -94,55 +144,16 @@ void CollectionStore::setRoot(std::string root) {
 std::vector<TreeNode>
 CollectionStore::scanLevel(const std::string &dirRelPath) const {
   std::vector<TreeNode> out;
-  fs::path dir = fs::path(fsutil::join(root_, dirRelPath));
-  std::error_code ec;
-  // Cache isDir + name once — comparator runs O(n log n), filename().string() allocs per call.
-  struct Entry {
-    fs::directory_entry ent;
-    bool isDir;
-    std::string name;
-    std::string order;    // fractional-index prefix ("" = not ordered yet)
-    std::string sortName; // display name, used only for unordered entries
-  };
-  std::vector<Entry> entries;
-  for (const auto &e : fs::directory_iterator(dir, ec)) {
-    // Do not follow symlinks (recursion cycles).
-    if (e.is_symlink())
-      continue;
-    Entry en{e, e.is_directory(), e.path().filename().string(), "", ""};
-    SplitOrder so = splitOrderPrefix(en.name);
-    en.order = so.order;
-    // Foreign entries (no key) fall back to DISPLAY name — the raw filename leads with a random id.
-    en.sortName = en.isDir ? so.rest : normalizeDisplayName(parseRequestFilename(so.rest).slug);
-    if (en.sortName.empty()) en.sortName = so.rest;
-    entries.push_back(std::move(en));
-  }
-  // Folders and requests share ONE key sequence; keyless (foreign) first, so they stay visible and new requests land last.
-  std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
-    bool ka = !a.order.empty(), kb = !b.order.empty();
-    if (ka != kb)
-      return !ka; // keyless first
-    if (!ka)
-      return a.sortName < b.sortName;
-    return a.order < b.order;
-  });
+  std::vector<LevelEntry> entries = readLevelEntries(fs::path(fsutil::join(root_, dirRelPath)));
+  std::stable_sort(entries.begin(), entries.end(), levelEntryBefore);
   for (const auto &en : entries) {
-    const std::string &fname = en.name;
     std::string childRel =
-        dirRelPath.empty() ? fname : dirRelPath + "/" + fname;
+        dirRelPath.empty() ? en.name : dirRelPath + "/" + en.name;
     if (en.isDir) {
-      if (isReservedDir(fname) || isHidden(fname))
+      if (isReservedDir(en.name) || isHidden(en.name))
         continue;
-      TreeNode folder;
-      folder.isFolder = true;
-      folder.relPath = childRel;
-      folder.name = splitOrderPrefix(fname).rest; // strip the order prefix (NO de-slug)
-      out.push_back(std::move(folder)); // empty children -> lazy expand later
-    } else if (en.ent.is_regular_file()) {
-      if (en.ent.path().extension() != ".json")
-        continue;
-      if (isConfigFile(fname) || isHidden(fname))
-        continue;
+      out.push_back(foldedFolderNode(en.name, childRel));
+    } else if (isRequestFile(en)) {
       out.push_back(buildRequestLeaf(en.ent.path(), childRel));
     }
   }

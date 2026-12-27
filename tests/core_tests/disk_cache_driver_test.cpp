@@ -283,6 +283,33 @@ void testOlderFormatDirectory(const fs::path& root) {
              "a directory written before binary markers existed still loads");
 }
 
+// The cap a driver is opened with holds before any put: least recently used first, like a put.
+void testCapLoweredBetweenRuns(const fs::path& root) {
+    std::printf("[disk_cache cap lowered between runs]\n");
+    const fs::path dir = root / "cap_restart";
+    {
+        DiskCacheDriver first(dir.string(), 300);
+        first.put("a", rec(1), 100);
+        first.put("b", rec(2), 100);
+        first.put("c", rec(3), 100);
+        first.get("a");   // order, oldest first: b, c, a
+    }
+    {
+        DiskCacheDriver lowered(dir.string(), 200);
+        DC_CHECK(lowered.usedBytes() == 200 && !hasFile(dir, "b") && hasFile(dir, "a") && hasFile(dir, "c"),
+                 "opening with a lower cap evicts the least recently used record and its file");
+        DC_CHECK(statusOf(lowered, "b") == -1 && statusOf(lowered, "c") == 3 && statusOf(lowered, "a") == 1,
+                 "the records that fit are still served");
+    }
+    DiskCacheDriver roomy(dir.string(), kRoomy);
+    DC_CHECK(roomy.usedBytes() == 200 && !roomy.get("b"), "the startup eviction is in the index the next driver reads");
+
+    const fs::path same = root / "cap_same";
+    { DiskCacheDriver first(same.string(), 300); first.put("a", rec(1), 100); first.put("b", rec(2), 200); }
+    DiskCacheDriver again(same.string(), 300);
+    DC_CHECK(again.usedBytes() == 300 && hasFile(same, "a") && hasFile(same, "b"), "an unchanged cap evicts nothing at startup");
+}
+
 } // namespace
 
 int run_disk_cache_driver_tests() {
@@ -291,6 +318,7 @@ int run_disk_cache_driver_tests() {
     testRoundtrip(root);
     testEvictionAndLru(root);
     testLimits(root);
+    testCapLoweredBetweenRuns(root);
     testRemoveAndClear(root);
     testTolerance(root);
     testRejectedPutIsNotStale(root);

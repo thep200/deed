@@ -3,7 +3,6 @@
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "core/app/core_api_client.hpp"
 #include "core/domain/request/request_model.hpp"

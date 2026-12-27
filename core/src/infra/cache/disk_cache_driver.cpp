@@ -50,6 +50,10 @@ DiskCacheDriver::DiskCacheDriver(std::string dir, std::uint64_t capBytes)
     fs::create_directories(dir_, ec);
     loadIndex();
     reconcile();
+    // A cap lowered since the last run applies now, not at the next put.
+    const std::size_t before = index_.size();
+    evictToFit();
+    if (index_.size() != before) persistIndex();
 }
 
 DiskCacheDriver::~DiskCacheDriver() {

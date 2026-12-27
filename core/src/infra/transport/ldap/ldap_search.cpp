@@ -1,5 +1,7 @@
 #include "infra/transport/ldap/ldap_internal.hpp"
 
+#include "infra/serialization/base64.hpp"
+
 #include <ldap.h>
 #include <openldap.h> // ldap_init_fd + LDAP_PROTO_TCP (not in ldap.h)
 
@@ -11,22 +13,6 @@
 namespace core::infra::ldap_detail {
 
 namespace {
-
-std::string b64(const char *p, std::size_t n) {
-  static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string o;
-  o.reserve((n + 2) / 3 * 4);
-  for (std::size_t i = 0; i < n; i += 3) {
-    unsigned v = (unsigned)(unsigned char)p[i] << 16;
-    if (i + 1 < n) v |= (unsigned)(unsigned char)p[i + 1] << 8;
-    if (i + 2 < n) v |= (unsigned char)p[i + 2];
-    o += tbl[(v >> 18) & 63];
-    o += tbl[(v >> 12) & 63];
-    o += i + 1 < n ? tbl[(v >> 6) & 63] : '=';
-    o += i + 2 < n ? tbl[v & 63] : '=';
-  }
-  return o;
-}
 
 bool textual(const berval *v) {
   for (std::size_t i = 0; i < v->bv_len; ++i) {
@@ -47,7 +33,7 @@ json entryToJson(LDAP *ld, LDAPMessage *e) {
     for (berval **v = vals; v && *v; ++v)
       if (!textual(*v)) { bin = true; break; }
     for (berval **v = vals; v && *v; ++v)
-      arr.push_back(bin ? b64((*v)->bv_val, (*v)->bv_len) : std::string((*v)->bv_val, (*v)->bv_len));
+      arr.push_back(bin ? core::base64::encode((*v)->bv_val, (*v)->bv_len) : std::string((*v)->bv_val, (*v)->bv_len));
     attrs[bin ? std::string(a) + ";base64" : std::string(a)] = std::move(arr);
     if (vals) ber_bvecfree(vals);
     ldap_memfree(a);

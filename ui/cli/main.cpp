@@ -142,7 +142,9 @@ int sendDomain(CoreApiClient &client, const d::RequestModel &m, int streamSecs) 
 
 // Client with stores for <root>; an unreadable settings file means defaults, so no key decrypts the env secrets.
 std::unique_ptr<CoreApiClient> openCollection(const char *root) {
-  auto client = CoreApiClient::create(CoreApiClient::Config{root});
+  CoreApiClient::Config cfg{root};
+  cfg.responseCache = false; // the CLI has no .env limits: its disk cap must not evict the GUI's cached responses
+  auto client = CoreApiClient::create(std::move(cfg));
   if (*root && client->appConfig().unreadable()) // an empty root builds a send-only client: no stores to ask
     std::cerr << "warning: app settings file is unreadable, using defaults (no encryption key)\n";
   return client;

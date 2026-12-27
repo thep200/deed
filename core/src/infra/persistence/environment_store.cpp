@@ -122,7 +122,8 @@ void EnvironmentStore::save(const Environment& e) {
 
 void EnvironmentStore::remove(const std::string& name) {
     std::error_code ec;
-    fs::remove(fs::path(envFile(root_, name)), ec);
+    fs::remove(fs::path(envFile(root_, name)), ec);   // a file that is not there is not an error here
+    if (ec) throw std::runtime_error("cannot remove environment '" + name + "': " + ec.message());
     epoch_.fetch_add(1, std::memory_order_relaxed);
 }
 

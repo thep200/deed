@@ -6,7 +6,9 @@
 #import "widgets/OS9Toast.h"
 
 #include <exception>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/app/persistence_repositories.hpp" // IEnvironmentRepository/ISessionRepository + Environment/EnvKey
@@ -19,8 +21,9 @@ static NSString *Key(NSString *env, NSString *alias) {
 static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 
 @implementation EnvWindowController {
-    core::app::IEnvironmentRepository *_envRepo;     // not owned (lives in CoreApiClient)
-    core::app::ISessionRepository *_sessionRepo;     // not owned
+    std::shared_ptr<void> _owner;                    // the CoreApiClient both repos point into
+    core::app::IEnvironmentRepository *_envRepo;     // lives in _owner
+    core::app::ISessionRepository *_sessionRepo;     // lives in _owner
     OS9EnvGrid *_grid;
 
     NSMutableArray<NSString *> *_envNames;  // index 0 = reserved "Global" (pinned, protected)
@@ -33,8 +36,10 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 }
 
 - (instancetype)initWithEnvRepo:(core::app::IEnvironmentRepository *)envRepo
-                        session:(core::app::ISessionRepository *)sessionRepo {
+                        session:(core::app::ISessionRepository *)sessionRepo
+                          owner:(std::shared_ptr<void>)owner {
     if ((self = [super init])) {
+        _owner = std::move(owner);
         _envRepo = envRepo;
         _sessionRepo = sessionRepo;
         _envNames = [NSMutableArray array];
@@ -139,14 +144,23 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
     if (unwritten.count == 0) {
         NSSet<NSString *> *written = [self listedEnvNames];
         NSMutableSet<NSString *> *left = [NSMutableSet set];
+        NSMutableDictionary<NSString *, NSString *> *why = [NSMutableDictionary dictionary];
         for (NSString *env in _removedEnvs) {
             if ([self fileOfRemovedEnv:env isLiveIn:written]) { [unremoved removeObject:env]; continue; }
-            try { _envRepo->remove(env.UTF8String); } catch (...) { [left addObject:env]; }
+            try { _envRepo->remove(env.UTF8String); }
+            catch (const std::exception &ex) {
+                [left addObject:env];
+                why[env] = [NSString stringWithUTF8String:ex.what()] ?: @"unknown error";
+            }
+            catch (...) { [left addObject:env]; }
         }
-        // The store's remove() reports nothing: an env that is still listed was not deleted.
+        // remove() throws with the reason; an env that is still listed without one was not deleted either.
         [left unionSet:[self listedEnvNames]];
         [unremoved intersectSet:left];
-        for (NSString *env in unremoved) [failed addObject:[NSString stringWithFormat:StrFmtEnvRemoveFailed, env]];
+        for (NSString *env in unremoved) {
+            NSString *line = [NSString stringWithFormat:StrFmtEnvRemoveFailed, env];
+            [failed addObject:why[env] ? [NSString stringWithFormat:@"%@ (%@)", line, why[env]] : line];
+        }
     }
     [_dirtyEnvs setSet:unwritten];
     [_removedEnvs setSet:unremoved];
@@ -173,6 +187,13 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
         if ([live caseInsensitiveCompare:env] == NSOrderedSame &&
             !([listed containsObject:live] && [listed containsObject:env])) return YES;
     }
+    return NO;
+}
+
+// Case-insensitive: two names differing only in case are one file on a case-insensitive volume.
+- (BOOL)envNameTaken:(NSString *)name except:(NSString *)own {
+    for (NSString *n in _envNames)
+        if (![n isEqualToString:own] && [n caseInsensitiveCompare:name] == NSOrderedSame) return YES;
     return NO;
 }
 
@@ -238,7 +259,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 - (void)envGrid:(OS9EnvGrid *)g renameEnv:(NSString *)oldEnv to:(NSString *)newEnv {
     if ([oldEnv isEqualToString:GlobalEnvName()]) return;   // reserved base
     if ([self refuseUnreadableEnv:oldEnv]) return;
-    if ([_envNames containsObject:newEnv]) {
+    if ([self envNameTaken:newEnv except:oldEnv]) {
         [self errorDialog:[NSString stringWithFormat:StrFmtEnvExists, newEnv]];
         return;
     }
@@ -261,7 +282,7 @@ static NSString *GlobalEnvName(void) { return @(core::kGlobalEnvName); }
 }
 
 - (void)envGrid:(OS9EnvGrid *)g addEnvNamed:(NSString *)name {
-    if (!name.length || [_envNames containsObject:name]) return;   // grid already validated; guard again
+    if (!name.length || [self envNameTaken:name except:nil]) return;   // grid already validated; guard again
     [_envNames addObject:name];
     [_dirtyEnvs addObject:name];
     [_removedEnvs removeObject:name];

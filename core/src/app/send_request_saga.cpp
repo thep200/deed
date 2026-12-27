@@ -64,6 +64,14 @@ std::optional<d::JsonText> jsonToValidate(const d::RequestModel &m) {
   return m.match([](const auto &p) { return validatableJson(p); });
 }
 
+// Only for text that already parsed as JSON: its first significant byte then tells the kind of the value.
+bool isJsonObjectOrNull(const std::string &t) {
+  const size_t i = t.find_first_not_of(" \t\r\n", t.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0);
+  return i == std::string::npos || t[i] == '{' || t[i] == 'n';
+}
+bool jsonShapeOk(const d::GraphQlRequest &p) { return isJsonObjectOrNull(p.op().variables.text()); }
+template <class T> bool jsonShapeOk(const T &) { return true; }
+
 struct FnSink final : d::IResponseSink {
   std::function<void(const d::ResponseEvent &)> fn;
   std::function<void(std::shared_ptr<d::ISessionControl>)> bind;
@@ -109,6 +117,10 @@ void SendRequestSaga::run(d::IRequestObserver &observer) {
       auto v = deps_.jsonValidator->validate(*jt);
       if (!v) {
         emit(d::ResponseEvent(d::EvFailed{{d::ErrorKind::Parse, v.error().message, {}}}));
+        return;
+      }
+      if (!request_.match([](const auto &p) { return jsonShapeOk(p); })) {
+        emit(d::ResponseEvent(d::EvFailed{{d::ErrorKind::Parse, "GraphQL variables must be a JSON object", {}}}));
         return;
       }
     }

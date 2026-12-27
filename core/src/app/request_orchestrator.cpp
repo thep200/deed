@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/executor_refused.hpp"
 #include "core/domain/http/http_request.hpp"
 
 namespace core::app {
@@ -58,7 +59,7 @@ RequestOrchestrator::send(const d::RequestModel &request, std::shared_ptr<d::IRe
     if (closed_)
       return d::Result<d::RequestExecutionId>::fail({d::ErrorCode::Cancelled, "shutting down"});
     exec = d::RequestExecutionId("exec_" + std::to_string(++counter_));
-    saga = std::make_shared<SendRequestSaga>(exec, request, deps_, std::move(rejected));
+    saga = std::make_shared<SendRequestSaga>(exec, request, deps_, rejected);
     sagas_[exec] = saga;
     ++handoffs_;
   }
@@ -71,11 +72,21 @@ RequestOrchestrator::send(const d::RequestModel &request, std::shared_ptr<d::IRe
   } done{*this};
 
   Executor exe = isLongLivedSend(request) ? streamExecutor_ : unaryExecutor_;
-  exe([this, saga, observer, exec]() {
-    saga->run(*observer);
-    std::lock_guard<std::mutex> lk(mu_);
-    sagas_.erase(exec);
-  });
+  try {
+    exe([this, saga, observer, exec]() {
+      saga->run(*observer);
+      std::lock_guard<std::mutex> lk(mu_);
+      sagas_.erase(exec);
+    });
+  } catch (const ExecutorRefused &e) {
+    { // the registered saga never ran and never will
+      std::lock_guard<std::mutex> lk(mu_);
+      sagas_.erase(exec);
+    }
+    // A rejected saga reaches no sender: it only reports, so it is safe on the caller's thread.
+    d::ApiError why = rejected ? *rejected : d::ApiError{d::ErrorKind::Internal, e.what(), {}};
+    SendRequestSaga(exec, request, deps_, std::move(why)).run(*observer);
+  }
   return d::Result<d::RequestExecutionId>::ok(exec);
 }
 

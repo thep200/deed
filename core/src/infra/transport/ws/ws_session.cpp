@@ -1,5 +1,7 @@
 #include "infra/transport/ws/ws_internal.hpp"
 
+#include "infra/serialization/base64.hpp"
+
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,7 +37,7 @@ std::string frameEnvelope(StreamDirection dir, bool binary, long long offMs,
     env["type"] = binary ? "binary" : "text";
     env["ts"] = offMs;
     if (binary) {
-        env["data_base64"] = base64(data, n);
+        env["data_base64"] = base64::encode(data, n);
     } else {
         auto j = nlohmann::json::parse(data, data + n, nullptr, false);
         if (!j.is_discarded()) env["data"] = std::move(j);   // embed parsed JSON when possible

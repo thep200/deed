@@ -45,22 +45,6 @@ inline long long nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-inline std::string base64(const std::uint8_t* data, std::size_t n) {
-    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((n + 2) / 3 * 4);
-    for (std::size_t i = 0; i < n; i += 3) {
-        unsigned v = data[i] << 16;
-        if (i + 1 < n) v |= data[i + 1] << 8;
-        if (i + 2 < n) v |= data[i + 2];
-        out.push_back(T[(v >> 18) & 0x3F]);
-        out.push_back(T[(v >> 12) & 0x3F]);
-        out.push_back(i + 1 < n ? T[(v >> 6) & 0x3F] : '=');
-        out.push_back(i + 2 < n ? T[v & 0x3F] : '=');
-    }
-    return out;
-}
-
 bool enqueue(const std::shared_ptr<WsSession>& s, OutFrame f);
 
 std::string frameEnvelope(StreamDirection dir, bool binary, long long offMs,

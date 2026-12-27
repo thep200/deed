@@ -22,6 +22,15 @@
     [self finishSending];
 }
 
+// The open request is going away: stop its send and orphan every result still on its way back to it.
+- (void)detachOpenRequestWork {
+    [self cancelInFlightForSwitch];
+    _currentHandle = ++_apiHandleCounter;   // response buffers still being formatted off main
+    _grpcMethodsReqSeq++;
+    [self invalidateGqlSchema];             // orphans a schema fetch and clears its fetching flag
+    [self showSavedGrpcMethodLabel];        // takes the popup out of "fetching"
+}
+
 // loadRequest reads disk + parses JSON (large request body) -> run in BACKGROUND, apply model on main.
 // The OLD request stays INTACT (editor + _model + _currentRel) until applied -> no "window" where the
 // editor is cleared mid-flight (safe when arrow-keying through the tree fast). Token _loadReqSeq: only the
@@ -30,16 +39,15 @@
     if (!_apiClient || rel.length == 0) return;
     NSString *relCopy = [rel copy];
     uint64_t token = ++_loadReqSeq;
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // ivar is main-thread only
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        MainWindowController *s = ws;
-        if (!s || !s->_apiClient) return;
         std::optional<core::domain::RequestModel> model;
         std::string err;
         std::map<std::string, std::string> drafts;
         try {
-            model = s->_apiClient->collection().loadRequest(relCopy.UTF8String);  // I/O OFF main
-            drafts = s->_apiClient->collection().loadBodyDrafts(relCopy.UTF8String); // OFF main too
+            model = api->collection().loadRequest(relCopy.UTF8String);  // I/O OFF main
+            drafts = api->collection().loadBodyDrafts(relCopy.UTF8String); // OFF main too
         } catch (const std::exception &e) { err = e.what(); }
         __block std::optional<core::domain::RequestModel> modelCopy = std::move(model);
         __block std::string errCopy = std::move(err);
@@ -64,14 +72,15 @@
         return;
     }
     BOOL switching = (_hasRequest && S(rel) != _currentRel);
+    // 1. A dirty -> autosave (editor A still intact). Failed + the user stays -> nothing of B is applied.
+    if (switching && ![self autosaveOrConfirmLeave]) {
+        OS9DismissContextMenus(_window);   // a menu opened for the row the selection is about to leave
+        [self revealAndSelectRequestById:N(_currentId) relPath:N(_currentRel)];   // highlight back, no reload
+        return;
+    }
+    // 2. cancel A's send + drop A's pending results. Not only on a switch: the RPC picker still fetches with no request open.
+    [self detachOpenRequestWork];
     if (switching) {
-        // 1. A dirty -> autosave (editor A still intact). Failed + the user stays -> nothing of B is applied.
-        if (![self autosaveOrConfirmLeave]) {
-            OS9DismissContextMenus(_window);   // a menu opened for the row the selection is about to leave
-            [self revealAndSelectRequestById:N(_currentId) relPath:N(_currentRel)];   // highlight back, no reload
-            return;
-        }
-        [self cancelInFlightForSwitch]; // 2. cancel A's in-flight request
         // 2b. commit + deactivate A's input context BEFORE clearing Scintilla.
         // Clearing content while the editor/response is still first responder = dangling input context -> crash
         // in updateWindows (especially when typing via IME then switching requests quickly).
@@ -115,16 +124,17 @@
 - (void)showCachedResponseForId:(const std::string &)reqId {
     if (reqId.empty() || !_apiClient) return;
     std::string idCopy = reqId;
+    uint64_t handle = _currentHandle;
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // ivar is main-thread only
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        MainWindowController *s = ws;
-        if (!s || !s->_apiClient) return;
-        auto rec = s->_apiClient->cache().getResponse(idCopy);    // disk I/O OFF the main thread
+        auto rec = api->cache().getResponse(idCopy);    // disk I/O OFF the main thread
         if (!rec) return;
         __block core::ResponseRecord recCopy = std::move(*rec);
         dispatch_async(dispatch_get_main_queue(), ^{
             MainWindowController *s2 = ws;
-            if (!s2 || s2->_currentId != idCopy) return;   // request switched -> drop stale result
+            if (!s2 || s2->_apiClient != api || s2->_currentId != idCopy) return;   // request or collection switched -> stale
+            if (s2->_currentHandle != handle || s2->_sending || s2->_hasResp) return;   // a send since then is newer than the cache
             if (recCopy.isError) {
                 [s2 displayErrorKind:recCopy.errorKind message:N(recCopy.errorMessage) elapsedMs:0]; // cached: no live time
             } else {
@@ -217,8 +227,8 @@
     namespace d = core::domain;
     if (!_model) return YES;                       // nothing open to sync
     const d::RequestModel &cur = *_model;
-    std::string url = S(_urlField.stringValue);
     RequestTypeUi *ui = TypeUiFor(cur.type());
+    std::string url = _urlHoldsImportText ? S([ui urlFieldText:cur]) : S(_urlField.stringValue);
 
     TypeUiSyncFail sf;
     auto rebuilt = [ui payloadFromBuffers:_reqBuffers
@@ -249,7 +259,12 @@
         BOOL match = (_currentId.size() && t.requestId.length && S(t.requestId) == _currentId) ||
                      (S(t.relPath) == _currentRel && !_currentRel.empty()) ||
                      (t.isFolder && t.relPath.length && [cur hasPrefix:[t.relPath stringByAppendingString:@"/"]]);
-        if (match) { _currentRel.clear(); _currentId.clear(); [self setHasRequest:NO]; return; }
+        if (match) {
+            [self detachOpenRequestWork];   // nothing may land in the closed editor
+            [self updateStatus:@""];        // the cancelled send's last live tick would stay on screen
+            _currentRel.clear(); _currentId.clear(); [self setHasRequest:NO];
+            return;
+        }
     }
 }
 
@@ -352,10 +367,16 @@
     // Stamp with the current load token; if the user switches request before this runs, drop the import.
     core::domain::ImportKind k = *kind;
     uint64_t seq = _loadReqSeq;
+    std::string openId = _currentId;
+    _urlHoldsImportText = YES;   // a save before the block below must not store the command as this request's URL
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         MainWindowController *s = ws;
-        if (!s || s->_loadReqSeq != seq) return;
+        if (!s) return;
+        s->_urlHoldsImportText = NO;
+        if (s->_currentId != openId) return;   // a load landed first: the paste was not meant for the request now open
+        [s restoreUrlField];                   // the command lives in `text`; the field goes back to the request's URL
+        if (s->_loadReqSeq != seq) return;
         if (k == core::domain::ImportKind::GraphQl) [s offerImport:text kind:k];
         else [s importNow:text kind:k];
     });

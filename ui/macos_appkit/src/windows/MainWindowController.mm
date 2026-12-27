@@ -79,6 +79,18 @@
     [self restoreLastCollection];
 }
 
+// App-config defaults read from .env (DeedConfig). Used when config.json lacks a key,
+// so users can tweak defaults via .env without editing code.
+- (core::AppConfig)appDefaultsFromEnv {
+    DeedConfig *dc = [DeedConfig shared];
+    core::AppConfig d;
+    d.fontName = S([dc stringFor:@"FONT_NAME" def:@""]);
+    d.fontSize = (int)[dc intFor:@"FONT_SIZE" def:core::kDefaultFontSize];
+    d.ramCacheSizeMb = (int)[dc intFor:@"RAM_CACHE_SIZE" def:core::kDefaultRamCacheSizeMb];
+    d.diskCacheSizeMb = (int)[dc intFor:@"DISK_CACHE_SIZE" def:core::kDefaultDiskCacheSizeMb];
+    return d;
+}
+
 // Reopen the most recent collection folder (saved in app-support). Skipped in test mode.
 - (void)restoreLastCollection {
     if (getenv("APICLIENT_OPEN")) return; // test affordance opens its own folder
@@ -311,7 +323,7 @@
                                                       action:@selector(manageEnvClicked:)];
     [_configPane addSubview:_manageEnvButton];
 
-    _envVC = [[EnvWindowController alloc] initWithEnvRepo:nullptr session:nullptr]; // repos set on open
+    _envVC = [[EnvWindowController alloc] initWithEnvRepo:nullptr session:nullptr owner:nullptr]; // repos set on open
 
     // Settings = JSON -> use SciTextView (Scintilla) like the request editor: JSON syntax coloring,
     // line numbers, Platinum theme, OS9 scrollbar. Scintilla manages its own buffer (no AppleSpell spawn).

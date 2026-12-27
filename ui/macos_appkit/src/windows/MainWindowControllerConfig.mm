@@ -260,7 +260,7 @@ static NSString *GrpcRpcLabel(const std::string &service, const std::string &met
 
     uint64_t seq = ++_grpcMethodsReqSeq;
     core::domain::GrpcRequest gReq = g; // copy for the background thread
-    core::app::CoreApiClient *api = _apiClient.get();
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // keeps the client alive across a collection switch
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto res = api->listGrpcMethods(gReq);
@@ -310,13 +310,16 @@ static NSString *GrpcRpcLabel(const std::string &service, const std::string &met
 
 #pragma mark - GraphQL schema introspection (Schema response tab)
 
-// Drop the cached schema (URL edit / request switch / send failure). Silent — no pane/display touch;
+// Drop the cached schema (URL edit / request switch / send failure) and orphan a fetch still in flight;
 // the NEXT Schema-tab click re-fetches. Mirrors showSavedGrpcMethodLabel's invalidate role.
 - (void)invalidateGqlSchema {
+    BOOL wasFetching = _gqlSchemaFetching;
+    _gqlSchemaReqSeq++;   // a result on its way back was fetched for the endpoint as it was
     _gqlSchemaSdl = nil;
     _gqlSchemaJson = nil;
     _gqlSchemaFetched = NO;
     _gqlSchemaFetching = NO;
+    if (wasFetching && [self respActiveTabIsSchema]) [self displayGqlSchemaPane];   // takes "Fetching schema..." off the pane
 }
 
 - (BOOL)respActiveTabIsSchema {
@@ -349,7 +352,7 @@ static NSString *GrpcRpcLabel(const std::string &service, const std::string &met
 
     uint64_t seq = ++_gqlSchemaReqSeq;
     core::domain::RequestModel mReq = *_model; // copy for the background thread
-    core::app::CoreApiClient *api = _apiClient.get();
+    std::shared_ptr<core::app::CoreApiClient> api = _apiClient;   // keeps the client alive across a collection switch
     __weak MainWindowController *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto res = api->introspectGraphQl(mReq);

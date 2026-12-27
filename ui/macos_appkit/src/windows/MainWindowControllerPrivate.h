@@ -62,7 +62,7 @@
 @protected
     // The UI talks ONLY to CoreApiClient (owns its stores/cache/senders); ALL sends (unary +
     // server-stream + WebSocket) route through IApiClient.
-    std::unique_ptr<core::app::CoreApiClient> _apiClient;
+    std::shared_ptr<core::app::CoreApiClient> _apiClient;   // off-main blocks hold their own copy taken on main
     std::shared_ptr<UiObserver> _apiObserver;     // kept alive for the in-flight send
     core::domain::RequestExecutionId _apiExec;    // handle to cancel / push the in-flight send
     uint64_t _apiHandleCounter;                   // synthesizes a RequestHandle for CoreResponseSink reuse
@@ -186,6 +186,7 @@
     NSTimer *_liveTimer;          // live status ticker while a request is in flight (elapsed + size)
     NSTimeInterval _reqStartTime; // monotonic start (systemUptime) of the in-flight request
     NSUInteger _urlPrevLen; // previous URL length -> detect "paste" (sudden jump)
+    BOOL _urlHoldsImportText; // a pasted import command sits in the URL field -> a save keeps the model's URL
     NSTextView *_fieldEditor; // shared field editor, all auto-features disabled
     NSString *_bodyMode;    // ENABLED body mode for the open request: json | text | xml | binary(file) | form-urlencoded(form)
     // Per-mode body drafts (mode -> editor text). The model's core::Body is a tagged union that stores
@@ -271,6 +272,7 @@
 - (NSDragOperation)outlineView:(NSOutlineView *)ov validateDrop:(id<NSDraggingInfo>)info                    proposedItem:(id)item proposedChildIndex:(NSInteger)idx;
 - (BOOL)outlineView:(NSOutlineView *)ov acceptDrop:(id<NSDraggingInfo>)info item:(id)item childIndex:(NSInteger)idx;
 - (void)cancelInFlightForSwitch;
+- (void)detachOpenRequestWork;
 - (void)loadRequestAtRel:(NSString *)rel;
 - (void)applyLoadedModel:(const core::domain::RequestModel &)model
                   drafts:(std::map<std::string, std::string>)drafts rel:(NSString *)rel;  // apply loaded model (on main)
@@ -315,6 +317,7 @@
 - (void)sendViaApiClient;     // route unary send through IApiClient
 - (void)streamViaApiClient;   // route server-stream (gRPC/SSE) through IApiClient
 - (void)wsViaApiClient;       // route WebSocket connect/send-frame through IApiClient
+- (void)wsConnectFailed:(NSString *)why;
 - (void)cancelClicked:(id)sender;
 - (void)armCancelWatchdog;    // escalate + force-settle so Cancel is never a no-op
 - (void)stopCancelWatchdog;

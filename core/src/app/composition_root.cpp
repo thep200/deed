@@ -14,6 +14,7 @@
 #include "core/infra/export/exporter.hpp"
 #include "core/domain/request/interaction_of.hpp"
 #include "app/aliasify.hpp"
+#include "app/executor_refused.hpp"
 #include "infra/platform/fs_util.hpp"
 #include "infra/platform/stream_pool.hpp"
 #include "infra/platform/thread_pool.hpp"
@@ -25,14 +26,11 @@
 #include "infra/transport/soap/native_soap_sender.hpp"
 #include "infra/transport/ldap/native_ldap_sender.hpp"
 
-#include <chrono>
 #include <exception>
 #include <functional>
 #include <map>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace core::app {
@@ -170,8 +168,9 @@ CoreApiClient::create(Config cfg, std::vector<std::unique_ptr<d::IRequestSender>
     c->sessionRepo_ = std::make_unique<SessionRepository>(*c->ownSession_);
     c->appConfigRepo_ = std::make_unique<AppConfigRepository>(*c->ownAppConfig_);
 
-    c->cacheRepo_ = std::make_unique<NativeResponseCacheRepository>(
-        c->ownAppConfig_.get(), buildCacheLimits(cfg), core::fsutil::join(cfg.collectionRoot, ".session"));
+    if (cfg.responseCache)
+      c->cacheRepo_ = std::make_unique<NativeResponseCacheRepository>(
+          c->ownAppConfig_.get(), buildCacheLimits(cfg), core::fsutil::join(cfg.collectionRoot, ".session"));
   }
 
   c->senders_ = std::move(senders);
@@ -193,7 +192,10 @@ CoreApiClient::create(Config cfg, std::vector<std::unique_ptr<d::IRequestSender>
         if (!pool->submit(job) && !streamPool->submit(job)) job();
       },
       [streamPool](std::function<void()> job) {
-        if (!streamPool->submit(job)) job();
+        // Never inline: a stream would hold the caller, the UI thread, until it ends.
+        if (!streamPool->submit(std::move(job)))
+          throw ExecutorRefused("cannot start the stream: too many streams are running or no thread could be "
+                                "started; close a stream and send again");
       });
   return c;
 }

@@ -13,6 +13,7 @@
 #include <curl/websockets.h>
 
 #include "infra/transport/shared/socket_abort.hpp" // connect phase: no callback runs, shutdown() the fd
+#include "infra/serialization/base64.hpp"
 #include "infra/transport/ws/ws_internal.hpp"
 #include "infra/transport/ws/ws_session_control.hpp"
 
@@ -48,8 +49,7 @@ void applyWsAuth(const d::Auth& auth, std::vector<std::pair<std::string, std::st
         } else if constexpr (std::is_same_v<T, d::AuthBasic>) {
             std::string creds = a.username + ":" + a.password;
             hdrs.push_back({"Authorization",
-                            "Basic " + base64(reinterpret_cast<const std::uint8_t*>(creds.data()),
-                                              creds.size())});
+                            "Basic " + base64::encode(creds)});
         }
     });
 }

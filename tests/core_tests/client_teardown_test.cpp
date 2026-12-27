@@ -7,10 +7,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "app/executor_refused.hpp"
 #include "core/app/core_api_client.hpp"
 #include "core/app/request_orchestrator.hpp"
 #include "saga_fakes.hpp"
@@ -223,6 +225,71 @@ void test_shutdown_waits_for_executor_handoff() {
   CT_CHECK(!sender.executed && f && f->error.kind == ErrorKind::Cancelled, "handoff: that send was cancelled, not run");
 }
 
+// An executor that cannot take a job ends that send with its reason; the job never runs on the caller.
+void test_refused_executor_fails_the_send() {
+  FakeClock clock;
+  FakeSender ws;
+  ws.type = RequestType::WebSocket;
+  ws.script = {completed()};
+  bool refuse = true;
+  RequestOrchestrator orch({{&ws}, &clock, nullptr, nullptr}, {}, [&](std::function<void()> job) {
+    if (refuse) throw core::app::ExecutorRefused("no room");
+    job();
+  });
+  auto obs = std::make_shared<FakeObserver>();
+  auto exec = orch.send(makeWs("ws_refused"), obs);
+  const auto *f = obs->events.empty() ? nullptr : obs->events.back().get<EvFailed>();
+  CT_CHECK(exec.isOk() && !ws.executed, "refused: the send is accepted and reaches no sender");
+  CT_CHECK(obs->events.size() == 1 && f && f->error.kind == ErrorKind::Internal && f->error.message == "no room",
+           "refused: the executor's reason is the only event");
+  CT_CHECK(exec.isOk() && !orch.cancel(exec.value()).isOk(), "refused: the execution is not left registered");
+
+  auto both = std::make_shared<FakeObserver>();
+  orch.send(makeWs("ws_rejected"), both, ApiError{ErrorKind::Parse, "ws.url: bad", {}});
+  const auto *b = both->events.empty() ? nullptr : both->events.back().get<EvFailed>();
+  CT_CHECK(both->events.size() == 1 && b && b->error.message == "ws.url: bad",
+           "refused: a send rejected earlier keeps its own reason");
+
+  refuse = false;
+  auto later = std::make_shared<FakeObserver>();
+  CT_CHECK(orch.send(makeWs("ws_ok"), later).isOk() && ws.executed && !later->events.empty() &&
+               later->events.back().is<EvCompleted>(),
+           "refused: the next send runs once there is room");
+}
+
+// At the stream limit one more stream must fail at once: run on the caller it would hold that thread for good.
+void test_stream_limit_fails_the_send() {
+  const int limit = 256; // StreamPool's default cap
+  auto probe = std::make_shared<Probe>();
+  auto client = makeClient(probe);
+  std::vector<std::shared_ptr<testobs::Collector>> observers;
+  bool accepted = true;
+  for (int i = 0; i < limit; ++i) {
+    observers.push_back(std::make_shared<testobs::Collector>());
+    accepted = client->send(makeWs("ws_" + std::to_string(i)), observers.back()).isOk() && accepted;
+  }
+  CT_CHECK(accepted && probe->waitEntered(limit), "limit: every stream up to the limit is parked in its sender");
+
+  auto extra = std::make_shared<testobs::Collector>();
+  Latch returned;
+  std::atomic<bool> extraOk{false};
+  std::thread sending([&] {
+    extraOk = client->send(makeWs("ws_extra"), extra).isOk();
+    returned.countDown();
+  });
+  const bool back = returned.wait(std::chrono::seconds(3));
+  CT_CHECK(back && extraOk, "limit: the send past the limit returns instead of running the stream on the caller");
+  const auto *f = extra->failed();
+  CT_CHECK(extra->terminal() && f && f->error.kind == ErrorKind::Internal &&
+               f->error.message.find("too many streams") != std::string::npos,
+           "limit: its observer gets one failure that names the limit");
+  CT_CHECK(probe->enteredCount() == limit, "limit: the refused stream reached no sender");
+  if (!back) probe->release();
+  sending.join();
+
+  CT_CHECK(destroyBounded(client, *probe), "limit: the client still tears down with the limit reached");
+}
+
 } // namespace
 
 int run_client_teardown_tests() {
@@ -232,6 +299,8 @@ int run_client_teardown_tests() {
   test_send_during_teardown_is_refused();
   test_cancel_all_keeps_accepting_shutdown_refuses();
   test_shutdown_waits_for_executor_handoff();
+  test_refused_executor_fails_the_send();
+  test_stream_limit_fails_the_send();
   std::printf("  client_teardown: %d passed, %d failed\n", ct_pass, ct_fail);
   return ct_fail;
 }
